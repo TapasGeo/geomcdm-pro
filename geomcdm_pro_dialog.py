@@ -548,7 +548,7 @@ class OverlayWindow(QDialog):
         for i in range(min(self.table.rowCount(),len(self.files))):
             if self.table.item(i,3):
                 try:self.saved[self.files[i]]=str(float(self.table.item(i,3).text()))
-                except Exception:pass
+                               except Exception:self.saved[self.files[i]]=self.saved.get(self.files[i],"0")
         self.table.setColumnCount(5);self.table.setHorizontalHeaderLabels(["Raster File","Cell Size","Size","3. Weight (%)","Reclassification"])
         if not self.files:
             self.table.setRowCount(1);it=QTableWidgetItem("No raster uploaded yet.");it.setFlags(it.flags()&~Qt.ItemIsEditable)
@@ -568,7 +568,7 @@ class OverlayWindow(QDialog):
         t=0
         for i in range(min(self.table.rowCount(),len(self.files))):
             try:t+=float(self.table.item(i,3).text())
-            except Exception:pass
+                        except Exception:t+=0
         self.tot.setText(f"Total Weight: {t:.1f}% (normalized to 100%)")
     def reclass(self):
         r=self.table.currentRow()
