@@ -1,8 +1,9 @@
 [general]
 name=GeoMCDM Pro
 qgisMinimumVersion=3.0
+qgisMaximumVersion=4.99
 description=43 MCDM techniques, weighted overlay and validation
-version=1.0
+version=1.0.3
 author=Tapas Das, Department of Geography, Presidency University, Kolkata
 email=dastapasru1995@gmail.com
 about=GeoMCDM Pro is a comprehensive QGIS plugin for Multi-Criteria Decision Making (MCDM) and spatial suitability analysis. It calculates criteria weights using 43 subjective and objective MCDM techniques, including AHP, Fuzzy AHP, MIF, SWARA, PIPRECIA, FUCOM, ANP, DEMATEL, Entropy, CRITIC, MEREC and PSI. The plugin integrates weight calculation with reclassification (manual, equal interval, quantile, Jenks, standard deviation and fuzzy), weighted overlay analysis, constraint masking, sensitivity analysis, uncertainty analysis and model validation with ROC-AUC and 18 other statistics. It provides a complete and reproducible workflow for flood susceptibility, landslide hazard, groundwater potential, agricultural suitability and urban planning studies.
@@ -10,7 +11,7 @@ tracker=https://github.com/TapasGeo/geomcdm-pro/issues
 repository=https://github.com/TapasGeo/geomcdm-pro
 homepage=https://github.com/TapasGeo/geomcdm-pro
 hasProcessingProvider=no
-changelog=Version 1.0: 43 MCDM techniques, overlay analysis, sensitivity, uncertainty and model validation.
+changelog=Version 1.0.3: Added support for QGIS 4.x. Version 1.0: 43 MCDM techniques, overlay analysis, sensitivity, uncertainty and model validation.
 tags=mcdm, ahp, fuzzy ahp, entropy, critic, suitability, weighted overlay, raster, validation, roc
 category=Raster
 icon=icon.png
