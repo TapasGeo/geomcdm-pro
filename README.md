@@ -1,6 +1,6 @@
 # GeoMCDM Pro
 
-![GeoMCDM Pro](icon.png)
+<img src="icon.png" width="160">
 
 **GeoMCDM Pro** is a QGIS plugin for Multi-Criteria Decision Making (MCDM) and spatial suitability analysis.
 
