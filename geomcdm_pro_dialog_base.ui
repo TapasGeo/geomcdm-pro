@@ -1,0 +1,1207 @@
+import os, csv, tempfile, time, math, numpy as np
+from qgis.PyQt import uic
+from qgis.PyQt.QtWidgets import *
+from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtGui import QColor
+from qgis.core import (QgsProject, QgsRasterLayer, QgsColorRampShader,
+                       QgsRasterShader, QgsSingleBandPseudoColorRenderer)
+from osgeo import gdal, osr
+from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.figure import Figure
+import matplotlib.pyplot as plt
+
+FORM_CLASS, _ = uic.loadUiType(os.path.join(os.path.dirname(__file__), 'geomcdm_pro_dialog_base.ui'))
+
+PALETTES = {
+    "Suitability (Green-Red)": ["#1a9850","#66bd63","#a6d96a","#fee08b","#fdae61","#d73027","#4575b4","#74add1"],
+    "Ocean Blue": ["#08306b","#08519c","#2171b5","#4292c6","#6baed6","#9ecae1","#c6dbef","#deebf7"],
+    "Warm": ["#67000d","#a50f15","#cb181d","#ef3b2c","#fb6a4a","#fc9272","#fcbba1","#fee0d2"],
+    "Viridis": ["#440154","#414487","#2a788e","#22a884","#7ad151","#fde725","#35b779","#21918c"],
+    "Pastel": ["#8dd3c7","#ffffb3","#bebada","#fb8072","#80b1d3","#fdb462","#b3de69","#fccde5"]}
+
+METHODOLOGY = {
+    "AHP": "Analytical Hierarchy Process compares criteria in pairs using Saaty's 1-9 scale of relative importance. Eigenvector weights are derived from the pairwise comparison matrix, and Consistency Ratio below 0.10 indicates acceptable expert judgement.",
+    "Fuzzy AHP": "Fuzzy AHP extends AHP by representing uncertain expert judgement with triangular fuzzy numbers instead of crisp values. Chang's extent analysis calculates the degree of possibility of each criterion, from which the final normalised weights are obtained.",
+    "BWM": "Best-Worst Method first identifies the most important and the least important criteria among all criteria. Only Best-to-Others and Others-to-Worst comparisons are required, and weights are solved by linear programming minimising the maximum deviation.",
+    "Fuzzy BWM": "Fuzzy BWM combines Best-Worst comparisons with triangular fuzzy numbers to handle uncertainty in preference. Fuzzy comparisons are defuzzified and the optimisation model then produces weights with lower inconsistency than full pairwise methods.",
+    "MIF": "Multi Influencing Factor method studies interrelationships among criteria, assigning major influence a value of 1.0 and minor influence 0.5. The total influence of each criterion is calculated and its relative effect gives the final criterion weight.",
+    "SWARA": "Step-wise Weight Assessment Ratio Analysis first ranks criteria from the most important to the least important. Comparative importance of each criterion with respect to the previous one is assessed step by step, and recalculated weights are normalised.",
+    "PIPRECIA": "Pivot Pairwise Relative Criteria Importance Assessment compares each criterion with the previous criterion in ranked order. It is suitable when criteria are arranged in descending order of importance, and relative weights are normalised for the final result.",
+    "FUCOM": "Full Consistency Method uses ranked criteria and comparative priority values between consecutive criteria. It mathematically ensures full consistency of pairwise relations, so deviation from full consistency should remain close to zero.",
+    "LBWA": "Level Based Weight Assessment groups criteria into different importance levels according to expert opinion. Influence values are assigned to criteria within each level, and level together with influence determines the final weight.",
+    "ANP": "Analytic Network Process considers dependence and feedback relationships among criteria, unlike the hierarchy of AHP. Pairwise matrices form a weighted supermatrix, and the limit supermatrix provides the final priority weights.",
+    "Entropy": "Entropy is an objective weighting method based on variation of data values among alternatives. Lower entropy indicates greater information content and higher importance, so degree of diversification determines the criterion weight.",
+    "CRITIC": "CRITIC is an objective method using standard deviation and inter-criteria correlation from the data matrix. Higher contrast intensity and lower correlation increase information content, which is normalised to obtain weights.",
+    "SD Method": "Standard Deviation method is an objective weighting technique based on dispersion of criterion data. Criteria showing greater variation among alternatives receive higher weight, and standard deviations are normalised to sum to one.",
+    "MEREC": "MEREC measures the effect of removing each criterion on the overall performance of alternatives. A greater removal effect indicates greater criterion importance, and removal effects are normalised to obtain final weights.",
+    "ROC": "Rank Order Centroid method converts simple criterion ranks into quantitative weights using centroid values. Higher ranked criteria receive progressively higher weights, and it requires only ordinal ranking information from experts.",
+    "Rank Sum": "Rank Sum method assigns weights inversely proportional to the rank position of each criterion. The most important criterion receives the highest rank-sum value, and all values are normalised to obtain final weights.",
+    "Rank Reciprocal": "Rank Reciprocal method uses the inverse value of each criterion rank for weight calculation. Importance decreases sharply for lower ranked criteria, and reciprocal values are normalised so that weights sum to one.",
+    "Rank Exponent": "Rank Exponent method raises rank values to an exponent parameter chosen by the decision maker. The parameter controls how strongly weight differences increase between criteria, and normalised values provide final weights.",
+    "SMART": "Simple Multi-Attribute Rating Technique assigns direct importance scores to criteria, commonly on a 0-100 scale. Scores reflect expert judgement of relative importance, and normalised scores represent the criterion weights.",
+    "SWING": "SWING method compares the swing from the worst level to the best level for each criterion. The most valuable swing receives the highest score, other swings are rated relative to it, and scores are normalised.",
+    "SIMOS": "SIMOS method arranges criteria cards from the least important to the most important criterion. Blank cards represent differences in importance between groups, and card positions are converted into normalised weights.",
+    "Revised SIMOS": "Revised SIMOS improves the original SIMOS card procedure used for criteria weighting. It uses the ratio between the most and least important criteria, providing more precise discrimination among criteria weights.",
+    "CILOS": "Criterion Impact Loss method is an objective technique based on impact loss in the data matrix. It measures the loss caused by each criterion on overall performance, and impact loss values are converted into weights.",
+    "IDOCRIW": "IDOCRIW integrates Entropy weights with CILOS impact-loss weights in a single objective framework. It combines information content and criterion impact together, and the integrated result provides the final objective weights."}
+
+CLASS_LABELS = ["Very Low Suitability", "Low Suitability", "Moderate Suitability",
+                "High Suitability", "Very High Suitability"]
+CLASS_COLOURS = ["#d73027", "#fdae61", "#fee08b", "#a6d96a", "#1a9850"]
+
+class TableWindow(QDialog):
+    def __init__(self, title, headers, rows, parent=None):
+        super().__init__(parent); self.setWindowTitle(title); self.resize(750, 450)
+        self.headers, self.rows = headers, rows
+        layout = QVBoxLayout(self)
+        table = QTableWidget(len(rows), len(headers)); table.setHorizontalHeaderLabels(headers)
+        for i, row in enumerate(rows):
+            for j, v in enumerate(row): table.setItem(i, j, QTableWidgetItem(str(v)))
+        table.resizeColumnsToContents(); layout.addWidget(table)
+        btn = QPushButton("Export Table as CSV"); btn.clicked.connect(self.export); layout.addWidget(btn)
+    def export(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save Table", "", "CSV File (*.csv)")
+        if path:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f); w.writerow(self.headers); w.writerows(self.rows)
+
+class GraphicWindow(QDialog):
+    def __init__(self, technique, names, weights, extra, parent=None):
+        super().__init__(parent); self.technique, self.names = technique, names
+        self.weights, self.extra = np.array(weights, float), extra
+        self.setWindowTitle(f"{technique} - Chart"); self.resize(850, 650)
+        layout = QVBoxLayout(self); edit = QHBoxLayout()
+        self.chart_type = QComboBox(); self.chart_type.addItems(["Horizontal Bar","Vertical Bar","Pie","Donut","Line","Radar"])
+        self.palette = QComboBox(); self.palette.addItems(PALETTES.keys())
+        self.chart_title = QLineEdit(f"{technique} Criteria Weight")
+        self.font_size = QSpinBox(); self.font_size.setRange(8, 24); self.font_size.setValue(11)
+        self.show_grid = QCheckBox("Show Grid"); self.show_grid.setChecked(True)
+        for w in [QLabel("Chart Type:"), self.chart_type, QLabel("Colour Palette:"), self.palette,
+                  QLabel("Title:"), self.chart_title, QLabel("Font Size:"), self.font_size, self.show_grid]:
+            edit.addWidget(w)
+        layout.addLayout(edit)
+        self.figure = Figure(figsize=(8, 5)); self.canvas = FigureCanvas(self.figure); layout.addWidget(self.canvas)
+        row = QHBoxLayout()
+        for text, fn in [("Update Chart", self.draw), ("Export as PNG", lambda: self.export("png")),
+                         ("Export as PDF", lambda: self.export("pdf"))]:
+            b = QPushButton(text); b.clicked.connect(fn); row.addWidget(b)
+        layout.addLayout(row); self.draw()
+    def export(self, ext):
+        path, _ = QFileDialog.getSaveFileName(self, "Save Chart", "", f"{ext.upper()} File (*.{ext})")
+        if path: self.figure.savefig(path, dpi=300, bbox_inches="tight")
+    def draw(self):
+        order = np.argsort(-self.weights); names = [self.names[i] for i in order]; values = self.weights[order] * 100
+        colours = (PALETTES[self.palette.currentText()] * 4)[:len(names)]; font = self.font_size.value()
+        chart = self.chart_type.currentText(); self.figure.clear()
+        if chart == "Radar":
+            ax = self.figure.add_subplot(111, polar=True)
+            ang = np.linspace(0, 2*np.pi, len(names), endpoint=False)
+            v = np.concatenate([values, [values[0]]]); a = np.concatenate([ang, [ang[0]]])
+            ax.plot(a, v, color=colours[0], linewidth=2); ax.fill(a, v, color=colours[0], alpha=0.3)
+            ax.set_xticks(ang); ax.set_xticklabels(names, fontsize=font)
+        else:
+            ax = self.figure.add_subplot(111)
+            if chart == "Horizontal Bar":
+                bars = ax.barh(names[::-1], values[::-1], color=colours[::-1], edgecolor="black")
+                ax.set_xlabel("Weight (%)", fontsize=font)
+                for b, v in zip(bars, values[::-1]): ax.text(v+0.4, b.get_y()+b.get_height()/2, f"{v:.1f}%", va="center", fontsize=font)
+            elif chart == "Vertical Bar":
+                bars = ax.bar(names, values, color=colours, edgecolor="black"); ax.set_ylabel("Weight (%)", fontsize=font); ax.tick_params(axis="x", rotation=30)
+                for b, v in zip(bars, values): ax.text(b.get_x()+b.get_width()/2, v+0.4, f"{v:.1f}%", ha="center", fontsize=font)
+            elif chart in ["Pie", "Donut"]:
+                ax.pie(values, labels=names, autopct="%1.1f%%", colors=colours, textprops={"fontsize": font},
+                       wedgeprops=dict(width=0.45 if chart == "Donut" else 1, edgecolor="white"))
+            elif chart == "Line":
+                ax.plot(names, values, marker="o", color=colours[0], linewidth=2)
+                ax.fill_between(names, values, alpha=0.25, color=colours[1]); ax.set_ylabel("Weight (%)", fontsize=font); ax.tick_params(axis="x", rotation=30)
+            if self.show_grid.isChecked() and chart not in ["Pie", "Donut"]: ax.grid(alpha=0.3)
+        ax.set_title(f"{self.chart_title.text()}\n{self.extra}", fontsize=font+2)
+        self.figure.tight_layout(); self.canvas.draw()
+
+class SensitivityWindow(QDialog):
+    def __init__(self, technique, names, weights, parent=None):
+        super().__init__(parent)
+        self.technique, self.names, self.weights = technique, names, np.array(weights, float)
+        self.changes = np.array([-25,-20,-15,-10,-5,0,5,10,15,20,25], float)
+        self.setWindowTitle(f"{technique} - Sensitivity Analysis"); self.resize(900, 680)
+        layout = QVBoxLayout(self); edit = QHBoxLayout()
+        self.chart_type = QComboBox()
+        self.chart_type.addItems(["Multi-Line (All Criteria)", "Tornado (±25% Range)",
+                                  "Heatmap (Weight Change)", "Rank Stability"])
+        self.focus = QComboBox(); self.focus.addItems(names)
+        self.palette = QComboBox(); self.palette.addItems(PALETTES.keys())
+        self.font_size = QSpinBox(); self.font_size.setRange(8, 24); self.font_size.setValue(11)
+        for w in [QLabel("Chart Type:"), self.chart_type, QLabel("Varied Criterion:"), self.focus,
+                  QLabel("Colour Palette:"), self.palette, QLabel("Font Size:"), self.font_size]:
+            edit.addWidget(w)
+        layout.addLayout(edit)
+        self.figure = Figure(figsize=(8.5, 5.2)); self.canvas = FigureCanvas(self.figure); layout.addWidget(self.canvas)
+        row = QHBoxLayout()
+        for text, fn in [("Update Chart", self.draw), ("Export as PNG", lambda: self.export("png")),
+                         ("Export as PDF", lambda: self.export("pdf"))]:
+            b = QPushButton(text); b.clicked.connect(fn); row.addWidget(b)
+        layout.addLayout(row); self.draw()
+    def export(self, ext):
+        path, _ = QFileDialog.getSaveFileName(self, "Save Chart", "", f"{ext.upper()} File (*.{ext})")
+        if path: self.figure.savefig(path, dpi=300, bbox_inches="tight")
+    def varied_weights(self, focus_index):
+        result = []
+        for change in self.changes:
+            w = self.weights.copy(); w[focus_index] = self.weights[focus_index] * (1 + change/100)
+            others = [j for j in range(len(w)) if j != focus_index]
+            for j in others: w[j] = self.weights[j] / self.weights[others].sum() * (1 - w[focus_index])
+            result.append(w)
+        return np.array(result)
+    def draw(self):
+        focus = self.focus.currentIndex(); font = self.font_size.value()
+        colours = (PALETTES[self.palette.currentText()] * 4)[:len(self.names)]
+        chart = self.chart_type.currentText(); self.figure.clear(); ax = self.figure.add_subplot(111)
+        data = self.varied_weights(focus) * 100
+        if chart == "Multi-Line (All Criteria)":
+            for j, name in enumerate(self.names):
+                ax.plot(self.changes, data[:, j], marker="o", linewidth=2.5 if j == focus else 1.5, color=colours[j], label=name)
+            ax.axvline(0, color="black", linestyle="--", linewidth=1)
+            ax.set_xlabel(f"Change in {self.names[focus]} Weight (%)", fontsize=font)
+            ax.set_ylabel("Resulting Criterion Weight (%)", fontsize=font)
+            ax.legend(fontsize=max(font-2,7), ncol=2); ax.grid(alpha=0.3)
+            ax.set_title(f"OAT Sensitivity: Varying {self.names[focus]} Weight\n{self.technique}", fontsize=font+2)
+        elif chart == "Tornado (±25% Range)":
+            lows, highs = [], []
+            for i in range(len(self.names)):
+                d = self.varied_weights(i)[:, i] * 100; lows.append(d[0]); highs.append(d[-1])
+            order = np.argsort(np.array(highs)-np.array(lows)); names = [self.names[i] for i in order]
+            base = self.weights[order]*100; low = np.array(lows)[order]; high = np.array(highs)[order]
+            ax.barh(names, high-base, left=base, color="#1a9850", edgecolor="black", label="+25%")
+            ax.barh(names, base-low, left=low, color="#d73027", edgecolor="black", label="-25%")
+            for i, v in enumerate(base): ax.plot([v,v], [i-0.4,i+0.4], color="black", linewidth=2)
+            ax.set_xlabel("Criterion Weight (%)", fontsize=font); ax.legend(fontsize=max(font-2,7)); ax.grid(axis="x", alpha=0.3)
+            ax.set_title(f"Tornado Diagram: Weight Range at ±25%\n{self.technique}", fontsize=font+2)
+        elif chart == "Heatmap (Weight Change)":
+            cm = data - self.weights*100; image = ax.imshow(cm.T, cmap="RdYlGn", aspect="auto")
+            ax.set_xticks(range(len(self.changes))); ax.set_xticklabels([f"{c:+.0f}%" for c in self.changes], fontsize=max(font-2,7))
+            ax.set_yticks(range(len(self.names))); ax.set_yticklabels(self.names, fontsize=font)
+            ax.set_xlabel(f"Change in {self.names[focus]} Weight", fontsize=font)
+            for i in range(len(self.names)):
+                for j in range(len(self.changes)):
+                    ax.text(j, i, f"{cm[j,i]:+.1f}", ha="center", va="center", fontsize=max(font-3,6))
+            self.figure.colorbar(image, ax=ax, label="Weight Change (%)")
+            ax.set_title(f"Heatmap: Effect of Varying {self.names[focus]}\n{self.technique}", fontsize=font+2)
+        elif chart == "Rank Stability":
+            ranks = np.array([len(self.names)-np.argsort(np.argsort(row)) for row in data])
+            for j, name in enumerate(self.names):
+                ax.plot(self.changes, ranks[:,j], marker="o", linewidth=2, color=colours[j], label=name)
+            ax.axvline(0, color="black", linestyle="--", linewidth=1)
+            ax.set_yticks(range(1, len(self.names)+1)); ax.invert_yaxis()
+            ax.set_xlabel(f"Change in {self.names[focus]} Weight (%)", fontsize=font)
+            ax.set_ylabel("Criterion Rank (1 = Most Important)", fontsize=font)
+            ax.legend(fontsize=max(font-2,7), ncol=2); ax.grid(alpha=0.3)
+            ax.set_title(f"Rank Stability: Varying {self.names[focus]} Weight\n{self.technique}", fontsize=font+2)
+        self.figure.tight_layout(); self.canvas.draw()
+
+class ReclassifyWindow(QDialog):
+    def __init__(self, raster_name, rules, parent=None):
+        super().__init__(parent); self.setWindowTitle(f"Reclassify - {raster_name}"); self.resize(450, 350)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Set the value range and score for each class. You can edit From, To and Score. "
+                                "For categorical raster, From and To are the class value."))
+        self.table = QTableWidget(len(rules), 3)
+        self.table.setHorizontalHeaderLabels(["From", "To", "Score"])
+        for i, (low, high, score) in enumerate(rules):
+            for j, v in enumerate([low, high, score]):
+                self.table.setItem(i, j, QTableWidgetItem(f"{v:.4f}" if j < 2 else str(v)))
+        layout.addWidget(self.table)
+        row = QHBoxLayout()
+        btn_add = QPushButton("Add Class"); btn_add.clicked.connect(self.add_row)
+        btn_ok = QPushButton("Save Reclassification"); btn_ok.clicked.connect(self.accept)
+        row.addWidget(btn_add); row.addWidget(btn_ok); layout.addLayout(row)
+    def add_row(self):
+        r = self.table.rowCount(); self.table.insertRow(r)
+        for j, v in enumerate(["0", "0", "1"]): self.table.setItem(r, j, QTableWidgetItem(v))
+    def get_rules(self):
+        rules = []
+        for i in range(self.table.rowCount()):
+            low = float(self.table.item(i,0).text()); high = float(self.table.item(i,1).text())
+            score = float(self.table.item(i,2).text())
+            if low > high: raise ValueError(f"Row {i+1}: From value is greater than To value.")
+            rules.append((low, high, score))
+        rules_sorted = sorted(rules)
+        for i in range(len(rules_sorted)-1):
+            if rules_sorted[i][1] > rules_sorted[i+1][0] and rules_sorted[i][0] != rules_sorted[i][1]:
+                raise ValueError("Reclassification ranges are overlapping. Please correct From and To values.")
+        return rules
+
+class ResultWindow(QDialog):
+    """Final map data table and graphical visualization."""
+    def __init__(self, rows, parent=None):
+        super().__init__(parent); self.rows = rows
+        self.setWindowTitle("Final Map - Data and Chart"); self.resize(900, 750)
+        layout = QVBoxLayout(self)
+        headers = ["Class", "Suitability", "Pixel Count", "Area (km²)", "Area (%)"]
+        table = QTableWidget(len(rows), len(headers)); table.setHorizontalHeaderLabels(headers)
+        for i, row in enumerate(rows):
+            for j, v in enumerate(row): table.setItem(i, j, QTableWidgetItem(str(v)))
+        table.resizeColumnsToContents(); layout.addWidget(table)
+        edit = QHBoxLayout()
+        self.chart_type = QComboBox(); self.chart_type.addItems(["Vertical Bar", "Horizontal Bar", "Pie", "Donut"])
+        self.value_type = QComboBox(); self.value_type.addItems(["Area (%)", "Area (km²)", "Pixel Count"])
+        self.chart_title = QLineEdit("Suitability Class Distribution")
+        self.font_size = QSpinBox(); self.font_size.setRange(8, 24); self.font_size.setValue(11)
+        for w in [QLabel("Chart Type:"), self.chart_type, QLabel("Value:"), self.value_type,
+                  QLabel("Title:"), self.chart_title, QLabel("Font Size:"), self.font_size]:
+            edit.addWidget(w)
+        layout.addLayout(edit)
+        self.figure = Figure(figsize=(8, 4.5)); self.canvas = FigureCanvas(self.figure); layout.addWidget(self.canvas)
+        row = QHBoxLayout()
+        for text, fn in [("Update Chart", self.draw), ("Export Data (CSV)", self.export_csv),
+                         ("Export Chart (PNG)", lambda: self.export_chart("png")),
+                         ("Export Chart (PDF)", lambda: self.export_chart("pdf"))]:
+            b = QPushButton(text); b.clicked.connect(fn); row.addWidget(b)
+        layout.addLayout(row); self.draw()
+    def values(self):
+        col = {"Pixel Count": 2, "Area (km²)": 3, "Area (%)": 4}[self.value_type.currentText()]
+        return np.array([float(r[col]) for r in self.rows])
+    def draw(self):
+        values = self.values(); font = self.font_size.value(); chart = self.chart_type.currentText()
+        self.figure.clear(); ax = self.figure.add_subplot(111)
+        if chart == "Vertical Bar":
+            bars = ax.bar(CLASS_LABELS, values, color=CLASS_COLOURS, edgecolor="black")
+            ax.set_ylabel(self.value_type.currentText(), fontsize=font); ax.tick_params(axis="x", rotation=20)
+            for b, v in zip(bars, values): ax.text(b.get_x()+b.get_width()/2, v, f"{v:.2f}", ha="center", va="bottom", fontsize=font)
+        elif chart == "Horizontal Bar":
+            bars = ax.barh(CLASS_LABELS[::-1], values[::-1], color=CLASS_COLOURS[::-1], edgecolor="black")
+            ax.set_xlabel(self.value_type.currentText(), fontsize=font)
+            for b, v in zip(bars, values[::-1]): ax.text(v, b.get_y()+b.get_height()/2, f" {v:.2f}", va="center", fontsize=font)
+        else:
+            ax.pie(values, labels=CLASS_LABELS, autopct="%1.1f%%", colors=CLASS_COLOURS,
+                   textprops={"fontsize": font},
+                   wedgeprops=dict(width=0.45 if chart == "Donut" else 1, edgecolor="white"))
+        if chart in ["Vertical Bar", "Horizontal Bar"]: ax.grid(alpha=0.3)
+        ax.set_title(self.chart_title.text(), fontsize=font+2)
+        self.figure.tight_layout(); self.canvas.draw()
+    def export_csv(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save Final Map Data", "", "CSV File (*.csv)")
+        if path:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["Class", "Suitability", "Pixel Count", "Area (km2)", "Area (%)"])
+                w.writerows(self.rows)
+    def export_chart(self, ext):
+        path, _ = QFileDialog.getSaveFileName(self, "Save Chart", "", f"{ext.upper()} File (*.{ext})")
+        if path: self.figure.savefig(path, dpi=300, bbox_inches="tight")
+
+class ValidationWindow(QDialog):
+    """Separate validation part: sampling points, observed value, 12 validation statistics."""
+    def __init__(self, result=None, geotransform=None, parent=None):
+        super().__init__(parent)
+        self.result = result; self.gt = geotransform; self.metrics = None
+        self.setWindowTitle("GeoMCDM Pro - Model Validation"); self.resize(1000, 820)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "<b>Validation Techniques:</b> ROC-AUC, PR-AUC, Accuracy, Sensitivity, Specificity, Precision, "
+            "F1-Score, Cohen's Kappa, MCC, TSS, Brier Score and Confusion Matrix.<br>"
+            "<b>Step 1:</b> Upload final suitability map, or open this window from Overlay Analysis.<br>"
+            "<b>Step 2:</b> Select sampling approach and number of points, then Generate Points.<br>"
+            "<b>Step 3:</b> Export points, go to field, fill Observed column (1 = suitable/present, 0 = not suitable/absent).<br>"
+            "<b>Step 4:</b> Type Observed value in table or Import Observed CSV, then Calculate Validation."))
+        row0 = QHBoxLayout()
+        btn_map = QPushButton("1. Upload Final Suitability Map"); btn_map.clicked.connect(self.upload_map)
+        self.map_label = QLabel("Map: loaded from Overlay" if result is not None else "Map: not loaded")
+        row0.addWidget(btn_map); row0.addWidget(self.map_label); layout.addLayout(row0)
+        row1 = QHBoxLayout()
+        self.method = QComboBox(); self.method.addItems(["Random", "Stratified Random", "Purposive"])
+        self.n_points = QSpinBox(); self.n_points.setRange(10, 5000); self.n_points.setValue(100)
+        self.threshold = QDoubleSpinBox(); self.threshold.setRange(1, 5); self.threshold.setSingleStep(0.1); self.threshold.setValue(3.0)
+        btn_gen = QPushButton("2. Generate Points"); btn_gen.clicked.connect(self.generate_points)
+        for w in [QLabel("Sampling Approach:"), self.method, QLabel("Number of Points:"), self.n_points,
+                  QLabel("Threshold Score:"), self.threshold, btn_gen]:
+            row1.addWidget(w)
+        layout.addLayout(row1)
+        self.table = QTableWidget(); layout.addWidget(self.table)
+        row2 = QHBoxLayout()
+        btn_export = QPushButton("Export Points (CSV)"); btn_export.clicked.connect(self.export_points)
+        btn_import = QPushButton("Import Observed CSV"); btn_import.clicked.connect(self.import_observed)
+        btn_calc = QPushButton("Calculate Validation"); btn_calc.clicked.connect(self.calculate)
+        btn_stats = QPushButton("Export Statistics (CSV)"); btn_stats.clicked.connect(self.export_stats)
+        for b in [btn_export, btn_import, btn_calc, btn_stats]: row2.addWidget(b)
+        layout.addLayout(row2)
+        edit = QHBoxLayout()
+        self.chart_type = QComboBox()
+        self.chart_type.addItems(["ROC Curve", "Precision-Recall Curve", "Confusion Matrix",
+                                  "Metrics Bar Chart", "Score Distribution"])
+        self.font_size = QSpinBox(); self.font_size.setRange(8, 24); self.font_size.setValue(11)
+        btn_chart = QPushButton("Update Chart"); btn_chart.clicked.connect(self.draw_chart)
+        for w in [QLabel("Chart Type:"), self.chart_type, QLabel("Font Size:"), self.font_size, btn_chart]:
+            edit.addWidget(w)
+        layout.addLayout(edit)
+        self.figure = Figure(figsize=(8, 4.2)); self.canvas = FigureCanvas(self.figure); layout.addWidget(self.canvas)
+        row3 = QHBoxLayout()
+        for text, fn in [("Export Chart (PNG)", lambda: self.export_chart("png")),
+                         ("Export Chart (PDF)", lambda: self.export_chart("pdf"))]:
+            b = QPushButton(text); b.clicked.connect(fn); row3.addWidget(b)
+        layout.addLayout(row3)
+        self.status = QLabel("Status: Generate points to begin."); self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+    def upload_map(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select Final Suitability Map", "",
+                                              "Raster Files (*.tif *.tiff *.img);;All Files (*)")
+        if not path: return
+        ds = gdal.Open(path)
+        array = ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
+        nodata = ds.GetRasterBand(1).GetNoDataValue()
+        if nodata is not None: array[array == nodata] = 0
+        self.result = array; self.gt = ds.GetGeoTransform()
+        self.map_label.setText(f"Map: {os.path.basename(path)}")
+        self.status.setText("Status: Map loaded. Now generate points.")
+
+    def generate_points(self):
+        try:
+            if self.result is None: raise ValueError("Please upload final suitability map first.")
+            rng = np.random.default_rng(42)
+            n = self.n_points.value(); method = self.method.currentText()
+            valid = np.argwhere(self.result > 0)
+            if len(valid) == 0: raise ValueError("No valid pixel found in map.")
+            chosen = []
+            if method == "Random":
+                idx = rng.choice(len(valid), size=min(n, len(valid)), replace=False)
+                chosen = valid[idx].tolist()
+            elif method == "Stratified Random":
+                per_class = max(1, n // 5)
+                for c in range(1, 6):
+                    cells = np.argwhere((self.result > c-1) & (self.result <= c))
+                    if len(cells):
+                        idx = rng.choice(len(cells), size=min(per_class, len(cells)), replace=False)
+                        chosen.extend(cells[idx].tolist())
+                rng.shuffle(chosen)
+            else:  # Purposive: half highest suitability, half lowest suitability
+                flat = np.argsort(self.result[self.result > 0])
+                valid_list = valid.tolist()
+                half = n // 2
+                chosen = [valid_list[i] for i in flat[:half]] + [valid_list[i] for i in flat[-half:]]
+                rng.shuffle(chosen)
+            headers = ["Sl No", "X Coordinate", "Y Coordinate", "Score", "Rank", "Label", "Observed"]
+            self.table.setRowCount(len(chosen)); self.table.setColumnCount(len(headers))
+            self.table.setHorizontalHeaderLabels(headers)
+            for i, (r, c) in enumerate(chosen):
+                x = self.gt[0] + (c + 0.5) * self.gt[1]
+                y = self.gt[3] + (r + 0.5) * self.gt[5]
+                score = float(self.result[r, c])
+                rank = int(np.ceil(score)); rank = min(max(rank, 1), 5)
+                label = 1 if score > self.threshold.value() else 0
+                values = [i+1, f"{x:.6f}", f"{y:.6f}", f"{score:.3f}", rank, label, ""]
+                for j, v in enumerate(values):
+                    item = QTableWidgetItem(str(v))
+                    if j != 6: item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    self.table.setItem(i, j, item)
+            self.table.resizeColumnsToContents()
+            self.status.setText(f"Status: {len(chosen)} {method} points generated. "
+                                "Export points, fill Observed column (1 or 0), then Calculate Validation.")
+        except Exception as e: QMessageBox.warning(self, "Sampling Error", str(e))
+
+    def table_rows(self):
+        rows = []
+        for i in range(self.table.rowCount()):
+            rows.append([self.table.item(i, j).text() if self.table.item(i, j) else ""
+                         for j in range(7)])
+        return rows
+
+    def export_points(self):
+        if self.table.rowCount() == 0:
+            QMessageBox.warning(self, "Export Error", "Please generate points first."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Save Validation Points", "", "CSV File (*.csv)")
+        if path:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["sl_no", "x_coordinate", "y_coordinate", "score", "rank", "label", "observed"])
+                w.writerows(self.table_rows())
+            self.status.setText(f"Status: Points exported to {path}")
+
+    def import_observed(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select CSV with Observed Column", "", "CSV File (*.csv)")
+        if not path: return
+        try:
+            with open(path, newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    sl = int(float(row.get("sl_no") or row.get("Sl No")))
+                    observed = row.get("observed") or row.get("Observed")
+                    if observed is not None and str(observed).strip() != "" and 1 <= sl <= self.table.rowCount():
+                        self.table.setItem(sl-1, 6, QTableWidgetItem(str(int(float(observed)))))
+            self.status.setText("Status: Observed values imported. Now Calculate Validation.")
+        except Exception as e: QMessageBox.warning(self, "Import Error", str(e))
+
+    def calculate(self):
+        try:
+            scores, labels, observed = [], [], []
+            for i in range(self.table.rowCount()):
+                obs_text = self.table.item(i, 6).text().strip() if self.table.item(i, 6) else ""
+                if obs_text == "": continue
+                obs = int(float(obs_text))
+                if obs not in [0, 1]: raise ValueError("Observed value must be 1 or 0.")
+                scores.append(float(self.table.item(i, 3).text()))
+                labels.append(int(self.table.item(i, 5).text()))
+                observed.append(obs)
+            scores = np.array(scores); labels = np.array(labels); observed = np.array(observed)
+            if len(observed) < 10: raise ValueError("Please fill Observed value for at least 10 points.")
+            if len(np.unique(observed)) < 2: raise ValueError("Observed column needs both 1 and 0 values.")
+            tp = int(np.sum((labels == 1) & (observed == 1))); tn = int(np.sum((labels == 0) & (observed == 0)))
+            fp = int(np.sum((labels == 1) & (observed == 0))); fn = int(np.sum((labels == 0) & (observed == 1)))
+            accuracy = (tp+tn) / len(observed)
+            sensitivity = tp/(tp+fn) if tp+fn else 0
+            specificity = tn/(tn+fp) if tn+fp else 0
+            precision = tp/(tp+fp) if tp+fp else 0
+            f1 = 2*precision*sensitivity/(precision+sensitivity) if precision+sensitivity else 0
+            po = accuracy
+            pe = ((tp+fp)*(tp+fn) + (fn+tn)*(fp+tn)) / len(observed)**2
+            kappa = (po-pe)/(1-pe) if pe != 1 else 0
+            denom = math.sqrt((tp+fp)*(tp+fn)*(tn+fp)*(tn+fn))
+            mcc = (tp*tn-fp*fn)/denom if denom else 0
+            tss = sensitivity + specificity - 1
+            prob = np.clip((scores-1)/4, 0, 1)
+            brier = float(np.mean((prob-observed)**2))
+            thresholds = np.sort(np.unique(scores))[::-1]
+            fpr, tpr, prec, rec = [0], [0], [1], [0]
+            for th in thresholds:
+                pred = scores >= th
+                tp_t = np.sum(pred & (observed == 1)); fp_t = np.sum(pred & (observed == 0))
+                fn_t = np.sum((~pred) & (observed == 1)); tn_t = np.sum((~pred) & (observed == 0))
+                tpr.append(tp_t/(tp_t+fn_t) if tp_t+fn_t else 0)
+                fpr.append(fp_t/(fp_t+tn_t) if fp_t+tn_t else 0)
+                prec.append(tp_t/(tp_t+fp_t) if tp_t+fp_t else 1)
+                rec.append(tp_t/(tp_t+fn_t) if tp_t+fn_t else 0)
+            fpr.append(1); tpr.append(1)
+            roc_auc = float(np.trapz(tpr, fpr))
+            pr_auc = float(np.trapz(prec, rec))
+            self.metrics = {
+                "ROC-AUC": roc_auc, "PR-AUC": pr_auc, "Accuracy": accuracy,
+                "Sensitivity": sensitivity, "Specificity": specificity, "Precision": precision,
+                "F1-Score": f1, "Cohen's Kappa": kappa, "MCC": mcc, "TSS": tss,
+                "Brier Score": brier}
+            self.confusion = (tp, fp, fn, tn)
+            self.roc_data = (fpr, tpr); self.pr_data = (rec, prec)
+            self.score_data = (scores, observed)
+            text = " | ".join([f"{k}: {v:.3f}" for k, v in self.metrics.items()])
+            self.status.setText(f"Validation Result (n={len(observed)}, TP={tp}, FP={fp}, FN={fn}, TN={tn}): {text}")
+            self.draw_chart()
+        except Exception as e: QMessageBox.warning(self, "Validation Error", str(e))
+
+    def draw_chart(self):
+        if self.metrics is None:
+            self.status.setText("Status: Calculate validation first, then chart will appear."); return
+        font = self.font_size.value(); chart = self.chart_type.currentText()
+        self.figure.clear(); ax = self.figure.add_subplot(111)
+        if chart == "ROC Curve":
+            fpr, tpr = self.roc_data
+            ax.plot(fpr, tpr, color="#1a9850", linewidth=2.5, label=f"ROC (AUC = {self.metrics['ROC-AUC']:.3f})")
+            ax.fill_between(fpr, tpr, alpha=0.2, color="#1a9850")
+            ax.plot([0,1], [0,1], color="black", linestyle="--", label="Random (AUC = 0.500)")
+            ax.set_xlabel("False Positive Rate", fontsize=font); ax.set_ylabel("True Positive Rate", fontsize=font)
+            ax.set_title("ROC Curve", fontsize=font+2); ax.legend(fontsize=font)
+        elif chart == "Precision-Recall Curve":
+            rec, prec = self.pr_data
+            ax.plot(rec, prec, color="#4575b4", linewidth=2.5, label=f"PR (AUC = {self.metrics['PR-AUC']:.3f})")
+            ax.fill_between(rec, prec, alpha=0.2, color="#4575b4")
+            ax.set_xlabel("Recall", fontsize=font); ax.set_ylabel("Precision", fontsize=font)
+            ax.set_title("Precision-Recall Curve", fontsize=font+2); ax.legend(fontsize=font)
+        elif chart == "Confusion Matrix":
+            tp, fp, fn, tn = self.confusion
+            matrix = np.array([[tn, fp], [fn, tp]])
+            image = ax.imshow(matrix, cmap="Greens")
+            ax.set_xticks([0,1]); ax.set_xticklabels(["Predicted 0", "Predicted 1"], fontsize=font)
+            ax.set_yticks([0,1]); ax.set_yticklabels(["Observed 0", "Observed 1"], fontsize=font)
+            names = [["TN", "FP"], ["FN", "TP"]]
+            for i in range(2):
+                for j in range(2):
+                    ax.text(j, i, f"{names[i][j]}\n{matrix[i,j]}", ha="center", va="center", fontsize=font+2)
+            ax.set_title("Confusion Matrix", fontsize=font+2)
+            self.figure.colorbar(image, ax=ax)
+        elif chart == "Metrics Bar Chart":
+            names = list(self.metrics.keys()); values = list(self.metrics.values())
+            colours = (PALETTES["Suitability (Green-Red)"] * 3)[:len(names)]
+            bars = ax.barh(names[::-1], values[::-1], color=colours[::-1], edgecolor="black")
+            ax.set_xlabel("Value", fontsize=font); ax.set_title("Validation Metrics", fontsize=font+2)
+            for b, v in zip(bars, values[::-1]):
+                ax.text(v, b.get_y()+b.get_height()/2, f" {v:.3f}", va="center", fontsize=font)
+        else:
+            scores, observed = self.score_data
+            ax.hist(scores[observed == 1], bins=10, alpha=0.7, color="#1a9850", label="Observed 1", edgecolor="black")
+            ax.hist(scores[observed == 0], bins=10, alpha=0.7, color="#d73027", label="Observed 0", edgecolor="black")
+            ax.axvline(self.threshold.value(), color="black", linestyle="--", label="Threshold")
+            ax.set_xlabel("Suitability Score", fontsize=font); ax.set_ylabel("Number of Points", fontsize=font)
+            ax.set_title("Score Distribution", fontsize=font+2); ax.legend(fontsize=font)
+        ax.grid(alpha=0.3)
+        self.figure.tight_layout(); self.canvas.draw()
+
+    def export_stats(self):
+        if self.metrics is None:
+            QMessageBox.warning(self, "Export Error", "Please calculate validation first."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Save Validation Statistics", "", "CSV File (*.csv)")
+        if path:
+            tp, fp, fn, tn = self.confusion
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f); w.writerow(["Validation Technique", "Value"])
+                for k, v in self.metrics.items(): w.writerow([k, round(v, 4)])
+                w.writerow(["True Positive", tp]); w.writerow(["False Positive", fp])
+                w.writerow(["False Negative", fn]); w.writerow(["True Negative", tn])
+            self.status.setText(f"Status: Validation statistics exported to {path}")
+
+    def export_chart(self, ext):
+        path, _ = QFileDialog.getSaveFileName(self, "Save Chart", "", f"{ext.upper()} File (*.{ext})")
+        if path: self.figure.savefig(path, dpi=300, bbox_inches="tight")
+
+class OverlayWindow(QDialog):
+    """Independent overlay with validation, ROC and full report."""
+    def __init__(self, criteria_names=None, criteria_weights=None, parent=None):
+        super().__init__(parent)
+        self.criteria_names = criteria_names or []
+        self.criteria_weights = criteria_weights
+        self.setWindowTitle("GeoMCDM Pro - Overlay Analysis"); self.resize(950, 760)
+        self.files = []; self.rules = {}; self.weights_saved = {}; self.windows = []
+        self.output_layer = None; self.output_path = None; self.result = None
+        self.scores = None; self.base_weights = None; self.selected_names = []
+        self.base_high_area = None
+        layout = QVBoxLayout(self)
+        if self.criteria_weights is not None:
+            weight_text = "<br><b>Calculated MCDM Weights:</b> " + ", ".join(
+                [f"{n}: {w*100:.2f}%" for n, w in zip(self.criteria_names, self.criteria_weights)])
+        else:
+            weight_text = "<br><b>Direct Overlay Mode:</b> Put your own Weight (%) for each raster."
+        layout.addWidget(QLabel(
+            "<b>Step 1:</b> Upload raster files. Cell size and CRS are checked, different CRS is reprojected automatically.<br>"
+            "<b>Step 2:</b> Select a raster and click Reclassify. Categorical raster is detected automatically.<br>"
+            "<b>Step 3:</b> Put the Weight (%) of each raster.<br>"
+            "<b>Step 4:</b> Click Create Overlay Map.<br>"
+            "<b>Step 5:</b> View data and chart, validation, and export full report." + weight_text))
+        btn_upload = QPushButton("1. Upload Raster Files"); btn_upload.clicked.connect(self.upload)
+        layout.addWidget(btn_upload)
+        self.table = QTableWidget(); layout.addWidget(self.table)
+        row1 = QHBoxLayout()
+        btn_reclass = QPushButton("2. Reclassify Selected Raster"); btn_reclass.clicked.connect(self.reclassify_selected)
+        btn_remove = QPushButton("Remove Selected Raster"); btn_remove.clicked.connect(self.remove_selected)
+        row1.addWidget(btn_reclass); row1.addWidget(btn_remove); layout.addLayout(row1)
+        self.total_label = QLabel("Total Weight: 0%"); layout.addWidget(self.total_label)
+        row2 = QHBoxLayout()
+        self.output_name = QLineEdit("Suitability Map")
+        btn_run = QPushButton("4. Create Overlay Map"); btn_run.clicked.connect(lambda: self.run_overlay(0))
+        btn_export = QPushButton("Export Map (GeoTIFF)"); btn_export.clicked.connect(self.export_map)
+        row2.addWidget(QLabel("Map Name:")); row2.addWidget(self.output_name)
+        row2.addWidget(btn_run); row2.addWidget(btn_export); layout.addLayout(row2)
+        row3 = QHBoxLayout()
+        btn_data = QPushButton("5. View Final Map Data & Chart"); btn_data.clicked.connect(self.view_result)
+        btn_csv = QPushButton("Export Data (CSV)"); btn_csv.clicked.connect(self.export_data)
+        btn_val = QPushButton("Open Validation"); btn_val.clicked.connect(self.open_validation)
+        btn_report = QPushButton("Export Full Report (PDF)"); btn_report.clicked.connect(self.export_report)
+        for b in [btn_data, btn_csv, btn_val, btn_report]: row3.addWidget(b)
+        layout.addLayout(row3)
+        layout.addWidget(QLabel("<b>Sensitivity:</b> Choose one raster and move the slider. Map and High suitability area change instantly."))
+        sens = QHBoxLayout()
+        self.sens_criterion = QComboBox()
+        self.sens_slider = QSlider(Qt.Horizontal); self.sens_slider.setRange(-25, 25)
+        self.sens_slider.setTickPosition(QSlider.TicksBelow); self.sens_slider.setTickInterval(5)
+        self.sens_label = QLabel("0%"); self.sens_slider.valueChanged.connect(self.instant_sensitivity)
+        sens.addWidget(self.sens_criterion); sens.addWidget(QLabel("-25%")); sens.addWidget(self.sens_slider)
+        sens.addWidget(QLabel("+25%")); sens.addWidget(self.sens_label); layout.addLayout(sens)
+        self.status = QLabel("Status: Upload raster files to begin."); self.status.setWordWrap(True)
+        layout.addWidget(self.status); self.refresh_table()
+
+    @staticmethod
+    def raster_info(path):
+        ds = gdal.Open(path); gt = ds.GetGeoTransform()
+        return ds.RasterXSize, ds.RasterYSize, abs(gt[1]), abs(gt[5])
+
+    def matched_weight(self, path):
+        if self.criteria_weights is None: return None
+        filename = os.path.basename(path).lower()
+        for name, w in zip(self.criteria_names, self.criteria_weights):
+            if name.lower() in filename: return float(w) * 100
+        return None
+
+    def upload(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Select Raster Files", "", "Raster Files (*.tif *.tiff *.img *.asc);;All Files (*)")
+        for path in paths:
+            if path not in self.files:
+                self.files.append(path); self.rules[path] = self.default_rules(path)
+        self.weights_saved = {}
+        for path in self.files:
+            w = self.matched_weight(path)
+            if w is not None: self.weights_saved[path] = f"{w:.2f}"
+        self.table.setRowCount(0); self.refresh_table()
+
+    def default_rules(self, path):
+        ds = gdal.Open(path); array = ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
+        nodata = ds.GetRasterBand(1).GetNoDataValue()
+        if nodata is not None: array[array == nodata] = np.nan
+        valid = array[np.isfinite(array)]
+        unique = np.unique(valid)
+        if len(unique) <= 20:
+            return [(float(v), float(v), i+1) for i, v in enumerate(unique)]
+        low, high = float(valid.min()), float(valid.max())
+        step = (high - low) / 5 if high > low else 1
+        return [(low + i*step, low + (i+1)*step, i+1) for i in range(5)]
+
+    def refresh_table(self):
+        for i in range(self.table.rowCount()):
+            if i < len(self.files) and self.table.item(i, 3):
+                self.weights_saved[self.files[i]] = self.table.item(i, 3).text()
+        self.table.setRowCount(len(self.files)); self.table.setColumnCount(5)
+        self.table.setHorizontalHeaderLabels(
+            ["Raster File", "Cell Size (X x Y)", "Size (Columns x Rows)", "3. Weight (%)", "Reclassification"])
+        ref = self.raster_info(self.files[0]) if self.files else None
+        ref_proj = gdal.Open(self.files[0]).GetProjection() if self.files else ""
+        equal_count = 0
+        for i, path in enumerate(self.files):
+            cols, rows, cell_x, cell_y = self.raster_info(path)
+            same_crs = gdal.Open(path).GetProjection() == ref_proj
+            equal = (cols, rows) == (ref[0], ref[1]) and abs(cell_x-ref[2]) < 1e-9 and abs(cell_y-ref[3]) < 1e-9 and same_crs
+            if equal: equal_count += 1
+            status = "Equal" if equal else "Not Equal / CRS different - will be aligned automatically"
+            self.table.setItem(i, 0, QTableWidgetItem(os.path.basename(path)))
+            self.table.setItem(i, 1, QTableWidgetItem(f"{cell_x:.6f} x {cell_y:.6f}  ({status})"))
+            self.table.setItem(i, 2, QTableWidgetItem(f"{cols} x {rows}"))
+            weight = self.weights_saved.get(path, f"{100.0/len(self.files):.1f}")
+            self.table.setItem(i, 3, QTableWidgetItem(weight))
+            rules_text = "; ".join([f"{a:.2f}-{b:.2f}:{s:g}" for a, b, s in self.rules[path]])
+            item = QTableWidgetItem(rules_text); item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+            self.table.setItem(i, 4, item)
+        self.table.resizeColumnsToContents()
+        self.sens_criterion.clear()
+        self.sens_criterion.addItems([os.path.basename(p) for p in self.files])
+        self.update_total()
+        if self.files:
+            self.status.setText(f"Status: {len(self.files)} raster(s) uploaded. "
+                                f"{equal_count} raster(s) have equal cell size and CRS. "
+                                f"{len(self.files)-equal_count} raster(s) will be aligned automatically.")
+
+    def update_total(self):
+        total = 0
+        for i in range(self.table.rowCount()):
+            try: total += float(self.table.item(i, 3).text())
+            except Exception: pass
+        self.total_label.setText(f"Total Weight: {total:.1f}%  (automatically normalized to 100%)")
+
+    def reclassify_selected(self):
+        row = self.table.currentRow()
+        if row < 0: QMessageBox.warning(self, "Reclassify", "Please select a raster first."); return
+        path = self.files[row]
+        window = ReclassifyWindow(os.path.basename(path), self.rules[path], self)
+        if window.exec_():
+            try:
+                self.rules[path] = window.get_rules(); self.refresh_table()
+                self.status.setText(f"Status: Reclassification saved for {os.path.basename(path)}.")
+            except Exception as e: QMessageBox.warning(self, "Reclassify Error", str(e))
+
+    def remove_selected(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            path = self.files.pop(row); self.rules.pop(path, None)
+            self.weights_saved = {}; self.table.setRowCount(0); self.refresh_table()
+
+    def aligned_array(self, path, reference):
+        ds = gdal.Open(path)
+        if (ds.RasterXSize, ds.RasterYSize) == (reference.RasterXSize, reference.RasterYSize) \
+                and ds.GetGeoTransform() == reference.GetGeoTransform() \
+                and ds.GetProjection() == reference.GetProjection():
+            return ds
+        gt = reference.GetGeoTransform()
+        bounds = (gt[0], gt[3] + gt[5]*reference.RasterYSize,
+                  gt[0] + gt[1]*reference.RasterXSize, gt[3])
+        return gdal.Warp("", ds, format="MEM", outputBounds=bounds,
+                         width=reference.RasterXSize, height=reference.RasterYSize,
+                         dstSRS=reference.GetProjection(), resampleAlg="near",
+                         dstNodata=np.nan)
+
+    def prepare(self):
+        if not self.files: raise ValueError("Please upload at least one raster file.")
+        self.reference = gdal.Open(self.files[0])
+        scores, weights = [], []
+        self.valid_mask = None
+        for i, path in enumerate(self.files):
+            ds = self.aligned_array(path, self.reference)
+            array = ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
+            nodata = ds.GetRasterBand(1).GetNoDataValue()
+            if nodata is not None: array[array == nodata] = np.nan
+            valid = np.isfinite(array)
+            self.valid_mask = valid if self.valid_mask is None else (self.valid_mask & valid)
+            score = np.zeros(array.shape, np.float32)
+            for low, high, value in self.rules[path]:
+                if low == high: score[array == low] = value
+                else: score[(array >= low) & (array <= high)] = value
+            scores.append(score)
+            w = float(self.table.item(i, 3).text())
+            if w < 0: raise ValueError("Weight cannot be negative.")
+            weights.append(w)
+        weights = np.array(weights, float)
+        if weights.sum() <= 0: raise ValueError("Total weight must be greater than zero.")
+        self.scores = scores; self.base_weights = weights / weights.sum()
+        self.selected_names = [os.path.basename(p) for p in self.files]
+        self.sens_criterion.clear(); self.sens_criterion.addItems(self.selected_names)
+
+    def high_area_percent(self, result):
+        valid = result[result > 0]
+        if valid.size == 0: return 0
+        return float(np.sum(result > 3) / valid.size * 100)
+
+    def run_overlay(self, change):
+        try:
+            self.update_total()
+            if change == 0 or self.scores is None: self.prepare()
+            weights = self.base_weights.copy()
+            if change != 0 and len(weights) > 1:
+                focus = self.sens_criterion.currentIndex()
+                weights[focus] = self.base_weights[focus] * (1 + change / 100)
+                others = [j for j in range(len(weights)) if j != focus]
+                for j in others:
+                    weights[j] = self.base_weights[j] / self.base_weights[others].sum() * (1 - weights[focus])
+            result = np.zeros(self.scores[0].shape, np.float32)
+            block = 512
+            for r in range(0, result.shape[0], block):
+                part = np.zeros((min(block, result.shape[0]-r), result.shape[1]), np.float32)
+                for arr, w in zip(self.scores, weights): part += arr[r:r+block] * w
+                result[r:r+block] = part
+            result[~self.valid_mask] = 0
+            self.result = result
+            if change == 0: self.base_high_area = self.high_area_percent(result)
+            self.write_output(result)
+            text = ", ".join([f"{n}: {w*100:.1f}%" for n, w in zip(self.selected_names, weights)])
+            high_now = self.high_area_percent(result)
+            change_text = ""
+            if self.base_high_area is not None:
+                change_text = (f" High+Very High area: {high_now:.2f}% "
+                               f"(change from base: {high_now-self.base_high_area:+.2f}%).")
+            self.status.setText(f"Status: Overlay map updated ({change:+d}%). Weights: {text}.{change_text}")
+        except Exception as e: QMessageBox.warning(self, "Overlay Error", str(e))
+
+    def pixel_area_km2(self):
+        gt = self.reference.GetGeoTransform()
+        cell_x, cell_y = abs(gt[1]), abs(gt[5])
+        srs = osr.SpatialReference(wkt=self.reference.GetProjection())
+        if srs.IsGeographic():
+            centre_lat = gt[3] + gt[5] * self.reference.RasterYSize / 2
+            dx_m = cell_x * 111320 * math.cos(math.radians(centre_lat))
+            dy_m = cell_y * 110540
+            return abs(dx_m * dy_m) / 1000000.0
+        return abs(cell_x * cell_y) / 1000000.0
+
+    def result_rows(self):
+        if self.result is None: raise ValueError("Please create the overlay map first.")
+        pixel_area = self.pixel_area_km2()
+        total = int(np.sum(self.result > 0))
+        rows = []
+        for i in range(5):
+            count = int(np.sum((self.result > i) & (self.result <= i + 1)))
+            rows.append([i + 1, CLASS_LABELS[i], count,
+                         round(count * pixel_area, 4),
+                         round(count / total * 100, 2) if total else 0])
+        rows.append(["Total", "", total, round(total * pixel_area, 4), 100.0])
+        return rows
+
+    def view_result(self):
+        try:
+            window = ResultWindow(self.result_rows()[:-1], self)
+            self.windows.append(window); window.show()
+        except Exception as e: QMessageBox.warning(self, "Data Error", str(e))
+
+    def export_data(self):
+        try:
+            rows = self.result_rows()
+            path, _ = QFileDialog.getSaveFileName(self, "Save Final Map Data", "", "CSV File (*.csv)")
+            if path:
+                with open(path, "w", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    w.writerow(["Class", "Suitability", "Pixel Count", "Area (km2)", "Area (%)"])
+                    w.writerows(rows)
+                self.status.setText(f"Status: Final map data exported to {path}")
+        except Exception as e: QMessageBox.warning(self, "Export Error", str(e))
+
+    def open_validation(self):
+        if self.result is None:
+            QMessageBox.warning(self, "Validation", "Please create the overlay map first."); return
+        window = ValidationWindow(self.result, self.reference.GetGeoTransform(), self)
+        self.windows.append(window); window.show()
+
+    def export_report(self):
+        try:
+            rows = self.result_rows()
+            path, _ = QFileDialog.getSaveFileName(self, "Save Full Report", "", "PDF File (*.pdf)")
+            if not path: return
+            with PdfPages(path) as pdf:
+                fig = plt.figure(figsize=(8, 10))
+                fig.text(0.5, 0.95, "GeoMCDM Pro - Suitability Analysis Report",
+                         ha="center", fontsize=16, weight="bold")
+                weights_text = "\n".join([f"{n}: {w*100:.2f}%"
+                                          for n, w in zip(self.selected_names, self.base_weights)])
+                fig.text(0.1, 0.88, f"Criteria and Weights:\n{weights_text}", fontsize=11, va="top")
+                ax = fig.add_axes([0.1, 0.35, 0.8, 0.4])
+                masked = np.ma.masked_where(self.result <= 0, self.result)
+                cmap = plt.matplotlib.colors.ListedColormap(CLASS_COLOURS)
+                ax.imshow(masked, cmap=cmap, vmin=1, vmax=5)
+                ax.set_title(self.output_name.text()); ax.set_xticks([]); ax.set_yticks([])
+                table_data = [[str(c) for c in r] for r in rows]
+                ax2 = fig.add_axes([0.1, 0.05, 0.8, 0.25]); ax2.axis("off")
+                ax2.table(cellText=table_data,
+                          colLabels=["Class", "Suitability", "Pixels", "Area (km2)", "Area (%)"],
+                          loc="center")
+                pdf.savefig(fig); plt.close(fig)
+                fig2, ax3 = plt.subplots(figsize=(8, 5))
+                values = [float(r[4]) for r in rows[:-1]]
+                bars = ax3.bar(CLASS_LABELS, values, color=CLASS_COLOURS, edgecolor="black")
+                ax3.set_ylabel("Area (%)"); ax3.set_title("Suitability Class Distribution")
+                plt.setp(ax3.get_xticklabels(), rotation=20, ha="right")
+                for b, v in zip(bars, values):
+                    ax3.text(b.get_x()+b.get_width()/2, v, f"{v:.2f}%", ha="center", va="bottom")
+                fig2.tight_layout(); pdf.savefig(fig2); plt.close(fig2)
+            self.status.setText(f"Status: Full report exported to {path}")
+        except Exception as e: QMessageBox.warning(self, "Report Error", str(e))
+
+    def write_output(self, result):
+        self.output_path = os.path.join(
+            tempfile.gettempdir(), f"geomcdm_overlay_{int(time.time()*1000)}.tif")
+        out = gdal.GetDriverByName("GTiff").Create(
+            self.output_path, result.shape[1], result.shape[0], 1, gdal.GDT_Float32)
+        out.SetGeoTransform(self.reference.GetGeoTransform()); out.SetProjection(self.reference.GetProjection())
+        band = out.GetRasterBand(1)
+        output = result.copy(); output[output <= 0] = -9999
+        band.WriteArray(output); band.SetNoDataValue(-9999); band.FlushCache(); out = None
+        name = self.output_name.text().strip() or "Suitability Map"
+        for lyr in list(QgsProject.instance().mapLayers().values()):
+            if lyr.name() == name: QgsProject.instance().removeMapLayer(lyr.id())
+        self.output_layer = QgsRasterLayer(self.output_path, name)
+        if not self.output_layer.isValid(): raise ValueError("Map layer could not be created.")
+        QgsProject.instance().addMapLayer(self.output_layer)
+        items = [QgsColorRampShader.ColorRampItem(i + 1, QColor(CLASS_COLOURS[i]), CLASS_LABELS[i])
+                 for i in range(5)]
+        shader = QgsRasterShader(); ramp = QgsColorRampShader()
+        ramp.setColorRampType(QgsColorRampShader.Discrete); ramp.setColorRampItemList(items)
+        shader.setRasterShaderFunction(ramp)
+        self.output_layer.setRenderer(
+            QgsSingleBandPseudoColorRenderer(self.output_layer.dataProvider(), 1, shader))
+        self.output_layer.triggerRepaint()
+
+    def instant_sensitivity(self, value):
+        value = int(round(value / 5) * 5)
+        if value != self.sens_slider.value():
+            self.sens_slider.blockSignals(True); self.sens_slider.setValue(value); self.sens_slider.blockSignals(False)
+        self.sens_label.setText(f"{value:+d}%")
+        if self.scores is not None: self.run_overlay(value)
+
+    def export_map(self):
+        if not self.output_path or not os.path.exists(self.output_path):
+            QMessageBox.warning(self, "Export Error", "Please create the overlay map first."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Save Overlay Map", "", "GeoTIFF File (*.tif)")
+        if path:
+            dataset = gdal.Open(self.output_path)
+            gdal.GetDriverByName("GTiff").CreateCopy(path, dataset); dataset = None
+            self.status.setText(f"Status: Map exported to {path}")
+
+class WeightResultWindow(QDialog):
+    """Separate window shown after MCDM weight calculation."""
+    def __init__(self, technique, names, weights, extra, parent=None):
+        super().__init__(parent)
+        self.technique, self.names, self.weights, self.extra = technique, names, weights, extra
+        self.windows = []
+        self.setWindowTitle(f"{technique} - Weight Result"); self.resize(700, 550)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"<b>{technique} Weight Calculation Complete</b><br>{extra}"))
+        order = np.argsort(-weights)
+        self.rows = [[r+1, names[i], f"{weights[i]:.4f}", f"{weights[i]*100:.2f}%"]
+                     for r, i in enumerate(order)]
+        table = QTableWidget(len(self.rows), 4)
+        table.setHorizontalHeaderLabels(["Rank", "Criterion", "Weight", "Weight (%)"])
+        for i, row in enumerate(self.rows):
+            for j, v in enumerate(row): table.setItem(i, j, QTableWidgetItem(str(v)))
+        table.resizeColumnsToContents(); layout.addWidget(table)
+        row = QHBoxLayout()
+        btn_chart = QPushButton("View Weight Chart"); btn_chart.clicked.connect(self.view_chart)
+        btn_csv = QPushButton("Export Weight Table (CSV)"); btn_csv.clicked.connect(self.export_csv)
+        row.addWidget(btn_chart); row.addWidget(btn_csv); layout.addLayout(row)
+        btn_overlay = QPushButton("Proceed to Overlay Analysis")
+        btn_overlay.clicked.connect(self.open_overlay); layout.addWidget(btn_overlay)
+    def view_chart(self):
+        window = GraphicWindow(self.technique, self.names, self.weights, self.extra, self)
+        self.windows.append(window); window.show()
+    def export_csv(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save Weight Table", "", "CSV File (*.csv)")
+        if path:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f); w.writerow(["Rank", "Criterion", "Weight", "Weight (%)"])
+                w.writerows(self.rows)
+    def open_overlay(self):
+        window = OverlayWindow(self.names, self.weights, self)
+        self.windows.append(window); window.show()
+
+class GeoMCDMProDialog(QDialog, FORM_CLASS):
+    def __init__(self, parent=None):
+        super().__init__(parent); self.setupUi(self)
+        self.setWindowTitle("GeoMCDM Pro"); self.resize(1000, 760); self.windows = []
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "<b>GeoMCDM Pro has three separate parts. Use any one, or use all together.</b>"))
+        top_row = QHBoxLayout()
+        btn_part1 = QPushButton("Part 1: MCDM Weight Calculation")
+        btn_overlay = QPushButton("Part 2: Overlay Analysis (Direct Use)")
+        btn_validation = QPushButton("Part 3: Model Validation")
+        btn_overlay.clicked.connect(self.open_overlay_direct)
+        btn_validation.clicked.connect(self.open_validation_direct)
+        top_row.addWidget(btn_part1)
+        top_row.addWidget(btn_overlay)
+        top_row.addWidget(btn_validation)
+        layout.addLayout(top_row)
+        layout.addWidget(QLabel("<b>Criteria Names (separated by commas)</b>"))
+        self.txt_criteria = QLineEdit("Slope,Rainfall,Soil,LULC,DEM,Topography"); layout.addWidget(self.txt_criteria)
+        layout.addWidget(QLabel("<b>Select MCDM Technique (24 Techniques)</b>"))
+        self.combo = QComboBox()
+        self.combo.addItems(["AHP","Fuzzy AHP","BWM","Fuzzy BWM","MIF","SWARA","PIPRECIA","FUCOM","LBWA","ANP",
+                             "Entropy","CRITIC","SD Method","MEREC","ROC","Rank Sum","Rank Reciprocal","Rank Exponent",
+                             "SMART","SWING","SIMOS","Revised SIMOS","CILOS","IDOCRIW"])
+        self.combo.currentTextChanged.connect(self.create_input); layout.addWidget(self.combo)
+        self.info = QLabel(); self.info.setWordWrap(True); layout.addWidget(self.info)
+        btn = QPushButton("Create Input Table"); btn.clicked.connect(self.create_input); layout.addWidget(btn)
+        self.table = QTableWidget(); layout.addWidget(self.table)
+        row = QHBoxLayout()
+        b1 = QPushButton("Calculate Weight"); b1.clicked.connect(self.calculate)
+        b2 = QPushButton("Sensitivity Analysis (±5% to ±25%)"); b2.clicked.connect(self.sensitivity)
+        row.addWidget(b1); row.addWidget(b2); layout.addLayout(row)
+        self.create_input()
+
+    def open_overlay_direct(self):
+        window = OverlayWindow(None, None, self)
+        self.windows.append(window); window.show()
+
+    def open_validation_direct(self):
+        window = ValidationWindow(None, None, self)
+        self.windows.append(window); window.show()
+
+    def input_setup(self):
+        t = self.combo.currentText(); meth = METHODOLOGY.get(t, "")
+        self.names = [x.strip() for x in self.txt_criteria.text().split(",") if x.strip()]; n = len(self.names)
+        if n < 2: raise ValueError("Please enter at least 2 criteria names.")
+        def info(text): self.info.setText(f"<b>{t}:</b> {text}<br><br><b>Methodology:</b> {meth}")
+        if t in ["AHP", "Fuzzy AHP", "ANP"]:
+            info("Enter pairwise comparison values (1-9 scale) in the upper triangular matrix. Reciprocal values are calculated automatically.")
+            return self.names, [[1]*n for _ in range(n)]
+        if t in ["BWM", "Fuzzy BWM"]:
+            info("The first criterion is the Best criterion and the last criterion is the Worst criterion. Enter Best-to-Others and Others-to-Worst values (1-9 scale).")
+            return ["Best-to-Others", "Others-to-Worst"], [[i+1, n-i] for i in range(n)]
+        if t == "MIF":
+            info("Enter the number of Major influences (weight 1.0) and Minor influences (weight 0.5) for each criterion.")
+            return ["Major Influence", "Minor Influence"], [[2, 1]] * n
+        if t in ["SWARA", "PIPRECIA"]:
+            info("Enter the Rank of each criterion (1 = most important) and the comparative importance value (Sj).")
+            return ["Rank", "Comparative Importance (Sj)"], [[i+1, 0 if i == 0 else 0.2] for i in range(n)]
+        if t == "FUCOM":
+            info("Enter the Rank of each criterion and the Comparative Priority value (Phi) with respect to the previous criterion.")
+            return ["Rank", "Comparative Priority (Phi)"], [[i+1, 1 if i == 0 else 1.2] for i in range(n)]
+        if t == "LBWA":
+            info("Assign each criterion to a Level (1 = most important level) and enter its Influence value (0-1).")
+            return ["Level", "Influence Value"], [[1, 0.5]] * n
+        if t in ["ROC", "Rank Sum", "Rank Reciprocal", "Rank Exponent"]:
+            info("Enter the Rank of each criterion (1 = most important). Ranks must be 1 to number of criteria, without repetition.")
+            return ["Rank"], [[i+1] for i in range(n)]
+        if t in ["SMART", "SWING", "SIMOS", "Revised SIMOS"]:
+            info("Enter the Importance Score of each criterion (0-100 scale).")
+            return ["Importance Score"], [[100 - i*10] for i in range(n)]
+        info("Objective weighting method. Enter positive observed data values for five alternatives or samples for each criterion.")
+        return (["Alternative 1","Alternative 2","Alternative 3","Alternative 4","Alternative 5"],
+                [[10+i*3, 12+i*2, 15+i*4, 11+i, 14+i*3] for i in range(n)])
+
+    def create_input(self):
+        try:
+            cols, data = self.input_setup()
+        except Exception as e:
+            QMessageBox.warning(self, "Input Error", str(e)); return
+        self.table.setRowCount(len(self.names)); self.table.setColumnCount(len(cols))
+        self.table.setHorizontalHeaderLabels(cols); self.table.setVerticalHeaderLabels(self.names)
+        for i in range(len(self.names)):
+            for j in range(len(cols)): self.table.setItem(i, j, QTableWidgetItem(str(data[i][j])))
+
+    def cell_value(self, i, j):
+        item = self.table.item(i, j)
+        if item is None or item.text().strip() == "":
+            raise ValueError(f"Empty value at row {i+1}, column {j+1}. Please fill all cells.")
+        try: value = float(item.text())
+        except Exception: raise ValueError(f"Invalid number '{item.text()}' at row {i+1}, column {j+1}.")
+        if not np.isfinite(value): raise ValueError("Values must be finite numbers.")
+        return value
+
+    def get_matrix(self):
+        n = len(self.names); m = np.ones((n, n), float)
+        for i in range(n):
+            for j in range(n):
+                if i < j:
+                    v = self.cell_value(i, j)
+                    if v <= 0 or v > 9:
+                        raise ValueError("Pairwise comparison values must be greater than 0 and maximum 9.")
+                    m[i, j] = v; m[j, i] = 1.0 / v
+        return m
+    def get_column(self, idx):
+        return np.array([self.cell_value(i, idx) for i in range(len(self.names))], float)
+    def get_data(self):
+        d = np.array([[self.cell_value(i, j) for j in range(5)] for i in range(len(self.names))], float)
+        if np.any(d <= 0): raise ValueError("Objective method data values must be positive.")
+        return d
+    @staticmethod
+    def normalize(w):
+        w = np.abs(np.array(w, float))
+        if w.sum() <= 0: raise ValueError("Calculated weights are zero. Please check input values.")
+        return w / w.sum()
+
+    def validate_ranks(self, rank):
+        n = len(self.names)
+        if sorted(rank.astype(int).tolist()) != list(range(1, n+1)):
+            raise ValueError(f"Ranks must be 1 to {n}, each rank used only once.")
+
+    def bwm_weights(self, best_to_others, others_to_worst):
+        n = len(self.names)
+        try:
+            from scipy.optimize import linprog
+            c = np.zeros(n+1); c[-1] = 1
+            a_ub, b_ub = [], []
+            for j in range(n):
+                row = np.zeros(n+1); row[0] = 1; row[j] = -best_to_others[j]; row[-1] = -1
+                a_ub.append(row); b_ub.append(0)
+                row = np.zeros(n+1); row[0] = -1; row[j] = best_to_others[j]; row[-1] = -1
+                a_ub.append(row); b_ub.append(0)
+                row = np.zeros(n+1); row[j] = 1; row[-2] = -others_to_worst[j]; row[-1] = -1
+                a_ub.append(row); b_ub.append(0)
+                row = np.zeros(n+1); row[j] = -1; row[-2] = others_to_worst[j]; row[-1] = -1
+                a_ub.append(row); b_ub.append(0)
+            a_eq = np.zeros((1, n+1)); a_eq[0, :n] = 1
+            res = linprog(c, A_ub=np.array(a_ub), b_ub=np.array(b_ub),
+                          A_eq=a_eq, b_eq=np.array([1.0]),
+                          bounds=[(0, None)]*(n+1), method="highs")
+            if res.success:
+                return self.normalize(res.x[:n]), float(res.x[-1])
+        except Exception:
+            pass
+        return self.normalize(np.sqrt((1/best_to_others) * others_to_worst)), None
+
+    def calculate_weights(self):
+        t = self.combo.currentText(); n = len(self.names); extra = ""
+        if t == "AHP":
+            m = self.get_matrix(); vals, vecs = np.linalg.eig(m); lam = max(vals.real)
+            w = self.normalize(vecs[:, vals.argmax()].real)
+            ci = (lam-n)/(n-1) if n > 1 else 0
+            ri = {3:0.58,4:0.90,5:1.12,6:1.24,7:1.32,8:1.41,9:1.45,10:1.49}.get(n, 1.49)
+            cr = ci/ri if ri else 0; extra = f"Consistency Ratio = {cr:.3f} ({'Acceptable' if cr < 0.10 else 'Not Acceptable'})"
+        elif t == "Fuzzy AHP":
+            m = self.get_matrix()
+            fuzzy = np.zeros((n, n, 3))
+            for i in range(n):
+                for j in range(n):
+                    v = m[i, j]
+                    fuzzy[i, j] = [max(v-1, 1/9), v, min(v+1, 9)] if v >= 1 else [1/min(1/v+1, 9), v, 1/max(1/v-1, 1)]
+            row_sum = fuzzy.sum(axis=1); total = row_sum.sum(axis=0)
+            extent = np.column_stack([row_sum[:,0]/total[2], row_sum[:,1]/total[1], row_sum[:,2]/total[0]])
+            degree = np.ones(n)
+            for i in range(n):
+                for j in range(n):
+                    if i == j: continue
+                    l1, m1, u1 = extent[i]; l2, m2, u2 = extent[j]
+                    if m1 >= m2: v = 1
+                    elif l2 >= u1: v = 0
+                    else: v = (l2-u1) / ((m1-u1) - (m2-l2))
+                    degree[i] = min(degree[i], v)
+            if degree.sum() == 0: degree = extent[:,1]
+            w = self.normalize(degree); extra = "Chang fuzzy extent analysis"
+        elif t in ["BWM", "Fuzzy BWM"]:
+            bo, ow = self.get_column(0), self.get_column(1)
+            if np.any(bo < 1) or np.any(bo > 9) or np.any(ow < 1) or np.any(ow > 9):
+                raise ValueError("BWM comparison values must be between 1 and 9.")
+            w, xi = self.bwm_weights(bo, ow)
+            extra = f"Best: {self.names[0]} | Worst: {self.names[-1]}"
+            if xi is not None: extra += f" | Deviation xi = {xi:.4f} (lower is more consistent)"
+        elif t == "MIF":
+            major, minor = self.get_column(0), self.get_column(1)
+            if np.any(major < 0) or np.any(minor < 0): raise ValueError("Influence numbers cannot be negative.")
+            w = self.normalize(major*1.0 + minor*0.5); extra = "Relative effect based on major and minor influences"
+        elif t in ["SWARA", "PIPRECIA", "FUCOM"]:
+            rank, val = self.get_column(0), self.get_column(1); self.validate_ranks(rank)
+            order = np.argsort(rank); q = np.ones(n)
+            for k in range(1, n):
+                if t == "SWARA":
+                    if val[order[k]] < 0: raise ValueError("SWARA Sj values cannot be negative.")
+                    q[order[k]] = q[order[k-1]] / (1 + val[order[k]])
+                elif t == "PIPRECIA":
+                    if val[order[k]] >= 2: raise ValueError("PIPRECIA values must be less than 2.")
+                    q[order[k]] = q[order[k-1]] / (2 - val[order[k]])
+                else:
+                    if val[order[k]] <= 0: raise ValueError("FUCOM Phi values must be positive.")
+                    q[order[k]] = q[order[k-1]] / val[order[k]]
+            w = self.normalize(q)
+            if t == "FUCOM": extra = "Full consistency deviation should be close to zero"
+        elif t == "LBWA":
+            level, influence = self.get_column(0), self.get_column(1)
+            if np.any(level < 1) or np.any(influence < 0) or np.any(influence > 1):
+                raise ValueError("Level must be 1 or more, Influence must be between 0 and 1.")
+            w = self.normalize(int(level.max()) / (level + influence))
+        elif t == "ANP":
+            m = self.get_matrix(); m = m / m.sum(axis=0)
+            limit = np.linalg.matrix_power(m, 100)
+            w = self.normalize(limit[:, 0]); extra = "Limit supermatrix method"
+        elif t == "Entropy":
+            d = self.get_data(); p = d / d.sum(axis=1, keepdims=True)
+            e = -np.sum(p * np.log(p + 1e-12), axis=1) / np.log(5)
+            w = self.normalize(1 - e); extra = "Degree of diversification = 1 - Entropy"
+        elif t == "CRITIC":
+            d = self.get_data()
+            nd = (d - d.min(axis=1, keepdims=True)) / (d.max(axis=1, keepdims=True) - d.min(axis=1, keepdims=True) + 1e-12)
+            w = self.normalize(nd.std(axis=1) * np.sum(1 - np.corrcoef(nd), axis=1))
+        elif t == "SD Method":
+            w = self.normalize(self.get_data().std(axis=1))
+        elif t == "MEREC":
+            d = self.get_data(); nd = np.min(d, axis=1, keepdims=True) / d
+            s = np.log(1 + (1/5) * np.sum(np.abs(np.log(nd)), axis=1))
+            removal = np.abs(s[:, None] - s[None, :]).sum(axis=1)
+            w = self.normalize(removal + 1e-9); extra = "Removal effect of criteria"
+        elif t == "ROC":
+            rank = self.get_column(0); self.validate_ranks(rank)
+            w = self.normalize(np.array([np.sum(1.0 / np.arange(int(r), n+1)) / n for r in rank]))
+        elif t == "Rank Sum":
+            rank = self.get_column(0); self.validate_ranks(rank)
+            w = self.normalize(n - rank + 1)
+        elif t == "Rank Reciprocal":
+            rank = self.get_column(0); self.validate_ranks(rank)
+            w = self.normalize(1.0 / rank)
+        elif t == "Rank Exponent":
+            rank = self.get_column(0); self.validate_ranks(rank)
+            w = self.normalize((n - rank + 1) ** 2); extra = "Exponent parameter = 2"
+        elif t in ["SMART", "SWING", "SIMOS", "Revised SIMOS"]:
+            score = self.get_column(0)
+            if np.any(score < 0) or np.any(score > 100):
+                raise ValueError("Importance Score must be between 0 and 100.")
+            w = self.normalize(score)
+        elif t == "CILOS":
+            d = self.get_data(); nd = d / d.max(axis=1, keepdims=True)
+            impact = np.abs(1 - nd.mean(axis=1)) + d.std(axis=1)/d.mean(axis=1)
+            w = self.normalize(impact); extra = "Criterion impact loss method"
+        elif t == "IDOCRIW":
+            d = self.get_data(); p = d / d.sum(axis=1, keepdims=True)
+            entropy_w = self.normalize(1 + np.sum(p * np.log(p + 1e-12), axis=1) / np.log(5))
+            nd = d / d.max(axis=1, keepdims=True)
+            cilos_w = self.normalize(np.abs(1 - nd.mean(axis=1)) + 0.01)
+            w = self.normalize(entropy_w * cilos_w); extra = "Integrated Entropy and CILOS weights"
+        return w, extra
+
+    def calculate(self):
+        try:
+            w, extra = self.calculate_weights()
+            window = WeightResultWindow(self.combo.currentText(), self.names, w, extra, self)
+            self.windows.append(window); window.show()
+        except Exception as e: QMessageBox.warning(self, "Calculation Error", str(e))
+
+    def sensitivity(self):
+        try:
+            w, _ = self.calculate_weights(); changes = [-25,-20,-15,-10,-5,0,5,10,15,20,25]; rows = []
+            for i, name in enumerate(self.names):
+                row = [name, f"{w[i]*100:.2f}%"]
+                for c in changes:
+                    changed = w[i] * (1 + c/100)
+                    row.append(f"{changed*100:.2f}% (others {100-changed*100:.2f}%)")
+                rows.append(row)
+            headers = ["Criterion", "Base Weight"] + [f"{c:+d}%" for c in changes]
+            tw = TableWindow("Sensitivity Analysis - OAT Weight Variation", headers, rows, self)
+            sw = SensitivityWindow(self.combo.currentText(), self.names, w, self)
+            self.windows.extend([tw, sw]); tw.show(); sw.show()
+        except Exception as e: QMessageBox.warning(self, "Sensitivity Error", str(e))
