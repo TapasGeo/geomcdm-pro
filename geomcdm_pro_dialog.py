@@ -4,7 +4,10 @@ from qgis.PyQt.QtCore import Qt,QTimer
 from qgis.PyQt.QtGui import QColor
 from qgis.core import QgsProject,QgsRasterLayer,QgsVectorLayer,QgsFeature,QgsGeometry,QgsPointXY,QgsColorRampShader,QgsRasterShader,QgsSingleBandPseudoColorRenderer
 from osgeo import gdal,osr,ogr
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+try:
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+except Exception:
+    from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 STYLE="""
 QDialog{background:#f3f8f7;font-family:'Segoe UI',Arial,sans-serif}
@@ -36,7 +39,7 @@ def title_label(text):
 def subtitle_label(text):
     lab=QLabel(text);lab.setProperty("role","subtitle");lab.setWordWrap(True);return lab
 def style(d):
-    d.setWindowFlags(Qt.Window|Qt.WindowMinimizeButtonHint|Qt.WindowMaximizeButtonHint|Qt.WindowCloseButtonHint);d.setStyleSheet(STYLE)
+    d.setWindowFlags(Qt.WindowType.Window|Qt.WindowType.WindowMinimizeButtonHint|Qt.WindowType.WindowMaximizeButtonHint|Qt.WindowType.WindowCloseButtonHint);d.setStyleSheet(STYLE)
     for t in d.findChildren(QTableWidget):t.setAlternatingRowColors(True)
     for b in d.findChildren(QPushButton):
         t=b.text();b.setProperty("kind","primary" if any(x in t for x in ["Upload","Create","Calculate","Run","Proceed","Generate","Update","Apply","Save","Overlay","Validation","Reclassify","View","Open","Export","Undo"]) else "secondary");b.style().unpolish(b);b.style().polish(b)
@@ -45,9 +48,51 @@ def auc_score(s,ob):
     order=np.argsort(s);ranks=np.empty(len(s),float);ranks[order]=np.arange(1,len(s)+1);pos=ob==1;n1=np.sum(pos);n0=len(ob)-n1;return float((np.sum(ranks[pos])-n1*(n1+1)/2)/(n1*n0)) if n1 and n0 else 0
 PALETTES={"Suitability":["#1a9850","#66bd63","#a6d96a","#fee08b","#fdae61","#d73027"],"Ocean Blue":["#08306b","#08519c","#2171b5","#4292c6","#6baed6","#9ecae1"],"Warm":["#67000d","#a50f15","#cb181d","#ef3b2c","#fb6a4a","#fc9272"],"Viridis":["#440154","#414487","#2a788e","#22a884","#7ad151","#fde725"]}
 GROUPS={"Subjective Techniques (Expert Opinion)":["AHP","Fuzzy AHP","MIF","SWARA","PIPRECIA","FUCOM","LBWA","ANP","ROC","Rank Sum","Rank Reciprocal","Rank Exponent","SMART","SWING","SIMOS","Revised SIMOS","Delphi Method","Direct Rating","Point Allocation","Ratio Weighting","Trade-Off Method","Eigenvector Method","LLSM","Thurstone Pairwise","DEMATEL","FARE Method","LMAW Method","OPA Method","RANCOM Method","DIBR Method"],"Objective Techniques (Data Based)":["Entropy","CRITIC","SD Method","MEREC","CILOS","IDOCRIW","Gini Index Method","Coefficient of Variation","Variance Method","Maximizing Deviation","CCSD Method","SECA Method","PSI Method"]}
-METHOD={t:"Expert opinion is converted into normalized criterion weight.<br>Higher weight means higher importance." for t in GROUPS["Subjective Techniques (Expert Opinion)"]}
-METHOD.update({t:"Objective data variation is converted into normalized criterion weight.<br>Higher weight means higher importance." for t in GROUPS["Objective Techniques (Data Based)"]})
-METHOD["AHP"]="Experts compare every criterion pair using Saaty 1-9 scale.<br>Principal eigenvector gives weight. Consistency Ratio must be below 0.10."
+METHOD={
+"AHP":"<b>Analytic Hierarchy Process (Saaty, 1980)</b><br><b>Input:</b> Pairwise comparison of every criterion pair using Saaty 1-9 scale (1=equal, 3=moderate, 5=strong, 7=very strong, 9=extreme importance).<br><b>Steps:</b> 1) Build comparison matrix, 2) Calculate principal eigenvector, 3) Normalize eigenvector to get weights, 4) Check Consistency Ratio (CR).<br><b>Formula:</b> Aw = λmax × w; CI = (λmax - n)/(n - 1); CR = CI/RI.<br><b>Interpretation:</b> CR must be below 0.10, otherwise expert judgement is inconsistent and must be revised.",
+"Fuzzy AHP":"<b>Fuzzy Analytic Hierarchy Process (Chang, 1996)</b><br><b>Input:</b> Pairwise comparison like AHP, but judgement is expressed as triangular fuzzy number (l, m, u) to handle uncertainty in expert opinion.<br><b>Steps:</b> 1) Convert Saaty values into fuzzy numbers, 2) Calculate fuzzy synthetic extent for each criterion, 3) Compare degree of possibility, 4) Normalize to get crisp weights.<br><b>Interpretation:</b> Better than AHP when expert opinion is vague or uncertain.",
+"MIF":"<b>Multi Influencing Factor (Muthu &amp; Sudhakar, 2018)</b><br><b>Input:</b> For each criterion, count Major Influence (=1.0) and Minor Influence (=0.5) on other criteria.<br><b>Steps:</b> 1) Identify interrelationship among criteria, 2) Add major and minor influence scores, 3) Normalize total score.<br><b>Formula:</b> Weight = (Major + 0.5 × Minor) / Sum of all scores.<br><b>Interpretation:</b> Criterion influencing many others gets higher weight.",
+"SWARA":"<b>Step-wise Weight Assessment Ratio Analysis (Keršulienė et al., 2010)</b><br><b>Input:</b> 1) Rank criteria from most to least important, 2) Comparative importance (sj) of each criterion compared to previous one.<br><b>Steps:</b> 1) Rank criteria, 2) Give sj value, 3) Calculate coefficient kj = sj + 1, 4) Recalculate weights qj = q(j-1)/kj, 5) Normalize.<br><b>Interpretation:</b> Simple method, experts directly decide importance difference.",
+"PIPRECIA":"<b>Pivot Pairwise Relative Criteria Importance Assessment (Stanujkić et al., 2017)</b><br><b>Input:</b> 1) Rank criteria, 2) Relative importance (sj) compared to previous criterion; sj greater than 1 means more important, less than 1 means less important.<br><b>Steps:</b> 1) Rank criteria, 2) Give sj, 3) Calculate kj = 2 - sj, 4) qj = q(j-1)/kj, 5) Normalize.<br><b>Interpretation:</b> Improvement of SWARA, ranking order can be changed during assessment.",
+"FUCOM":"<b>Full Consistency Method (Pamučar et al., 2018)</b><br><b>Input:</b> 1) Rank criteria, 2) Comparative priority (Phi) between consecutive criteria.<br><b>Steps:</b> 1) Rank criteria, 2) Give Phi values, 3) Solve optimization model with full consistency condition, 4) Normalize weights.<br><b>Formula:</b> w(k)/w(k+1) = Phi(k/k+1), and sum of weights = 1.<br><b>Interpretation:</b> Very few comparisons needed, deviation from full consistency (DFC) should be near zero.",
+"LBWA":"<b>Level Based Weight Assessment (Žižović &amp; Pamučar, 2019)</b><br><b>Input:</b> 1) Group criteria into levels of importance, 2) Influence value within each level.<br><b>Steps:</b> 1) Select most important criterion, 2) Arrange others in levels, 3) Give influence value, 4) Calculate weight function, 5) Normalize.<br><b>Interpretation:</b> Useful when many criteria are present and grouping is easier than ranking.",
+"ANP":"<b>Analytic Network Process (Saaty, 1996)</b><br><b>Input:</b> Pairwise comparison like AHP, but criteria may depend on and influence each other (network, not hierarchy).<br><b>Steps:</b> 1) Build pairwise matrix, 2) Create supermatrix, 3) Raise supermatrix to large power until stable (limit supermatrix), 4) Column values give weights.<br><b>Interpretation:</b> Use when criteria are interdependent, e.g., slope, rainfall and soil influence each other.",
+"ROC":"<b>Rank Order Centroid (Barron &amp; Barrett, 1996)</b><br><b>Input:</b> Only rank of each criterion, 1 = most important.<br><b>Formula:</b> w(r) = (1/n) × [1/r + 1/(r+1) + ... + 1/n], where r = rank, n = number of criteria.<br><b>Interpretation:</b> No expert score needed, weight is centroid of all possible weights matching the rank order.",
+"Rank Sum":"<b>Rank Sum Method</b><br><b>Input:</b> Only rank of each criterion.<br><b>Formula:</b> w = (n - r + 1) / Sum(n - r + 1), where r = rank.<br><b>Interpretation:</b> Weight decreases linearly with rank. Simple and transparent.",
+"Rank Reciprocal":"<b>Rank Reciprocal Method</b><br><b>Input:</b> Only rank of each criterion.<br><b>Formula:</b> w = (1/r) / Sum(1/r).<br><b>Interpretation:</b> Top-ranked criterion gets much higher weight than lower ranks.",
+"Rank Exponent":"<b>Rank Exponent Method</b><br><b>Input:</b> Only rank of each criterion.<br><b>Formula:</b> w = (n - r + 1)² / Sum(n - r + 1)².<br><b>Interpretation:</b> Gives stronger importance to top criteria than Rank Sum method.",
+"SMART":"<b>Simple Multi-Attribute Rating Technique (Edwards, 1977)</b><br><b>Input:</b> Importance score (0-100) for each criterion, most important criterion gets 100.<br><b>Steps:</b> 1) Rank criteria, 2) Give score to each, 3) Normalize scores.<br><b>Formula:</b> w = Score / Sum of scores.<br><b>Interpretation:</b> Very simple direct rating method.",
+"SWING":"<b>SWING Method (von Winterfeldt &amp; Edwards, 1986)</b><br><b>Input:</b> Imagine all criteria at worst level. Which criterion improvement from worst to best is most valuable? Give it 100, others proportionally less.<br><b>Formula:</b> w = Swing score / Sum of swing scores.<br><b>Interpretation:</b> Weight depends on value of change (swing), not only importance.",
+"SIMOS":"<b>SIMOS Method (Simos, 1990)</b><br><b>Input:</b> Arrange criteria cards from least to most important; equal importance criteria stay in same group.<br><b>Steps:</b> 1) Order criteria, 2) Position value gives score, 3) Normalize.<br><b>Interpretation:</b> Visual card-sorting method, easy for experts.",
+"Revised SIMOS":"<b>Revised SIMOS Method (Figueira &amp; Roy, 2002)</b><br><b>Input:</b> Order criteria like SIMOS, plus blank cards between groups to show importance gap, and ratio (z) between most and least important criterion.<br><b>Steps:</b> 1) Order with blank cards, 2) Give z ratio, 3) Calculate normalized weights.<br><b>Interpretation:</b> More accurate than original SIMOS because gap between criteria is considered.",
+"Delphi Method":"<b>Delphi Method (Dalkey &amp; Helmer, 1963)</b><br><b>Input:</b> Importance score from multiple experts in repeated anonymous rounds.<br><b>Steps:</b> 1) Experts give score, 2) Average score is shown to all, 3) Experts revise score, 4) Repeat until consensus, 5) Normalize final average.<br><b>Interpretation:</b> Reduces bias of one expert, best for group decision.",
+"Direct Rating":"<b>Direct Rating Method</b><br><b>Input:</b> Direct importance score for each criterion, e.g., 1-10 or 0-100 scale.<br><b>Formula:</b> w = Score / Sum of scores.<br><b>Interpretation:</b> Fastest method, but fully dependent on expert judgement.",
+"Point Allocation":"<b>Point Allocation / Constant Sum Method</b><br><b>Input:</b> Distribute total 100 points among all criteria according to importance.<br><b>Formula:</b> w = Allocated points / 100.<br><b>Interpretation:</b> Expert must trade off: giving more points to one criterion means less for others.",
+"Ratio Weighting":"<b>Ratio Weighting Method</b><br><b>Input:</b> Least important criterion = 10. Other criteria are rated as ratio of it, e.g., 20 means twice as important.<br><b>Formula:</b> w = Ratio score / Sum of ratio scores.<br><b>Interpretation:</b> Weight shows how many times one criterion is more important than another.",
+"Trade-Off Method":"<b>Trade-Off Method</b><br><b>Input:</b> Expert states how much of one criterion can be sacrificed to gain improvement in another criterion.<br><b>Steps:</b> 1) Compare trade-off between criteria pairs, 2) Convert trade-off into score, 3) Normalize.<br><b>Interpretation:</b> Weight reflects real sacrifice value, used in economics and planning.",
+"Eigenvector Method":"<b>Eigenvector Method</b><br><b>Input:</b> Pairwise comparison matrix like AHP.<br><b>Formula:</b> Principal eigenvector of matrix, normalized, gives weights: Aw = λmax × w.<br><b>Interpretation:</b> Mathematical core of AHP, without consistency check.",
+"LLSM":"<b>Logarithmic Least Squares Method</b><br><b>Input:</b> Pairwise comparison matrix.<br><b>Formula:</b> w(i) = Geometric mean of row i, then normalize.<br><b>Interpretation:</b> Alternative to eigenvector method, minimizes logarithmic error in comparison.",
+"Thurstone Pairwise":"<b>Thurstone Pairwise Comparison</b><br><b>Input:</b> Pairwise comparison matrix.<br><b>Steps:</b> 1) Divide each column by column sum, 2) Average of each row gives weight.<br><b>Interpretation:</b> Simple approximation of AHP weight, easy to calculate manually.",
+"DEMATEL":"<b>Decision Making Trial and Evaluation Laboratory (Gabus &amp; Fontela, 1972)</b><br><b>Input:</b> Direct influence of each criterion on every other criterion, scale 0 = no influence to 4 = very high influence. Diagonal = 0.<br><b>Steps:</b> 1) Normalize direct relation matrix, 2) Calculate total relation matrix T = N(I - N)⁻¹, 3) Row sum (D) + Column sum (R) = prominence, 4) Normalize D + R.<br><b>Interpretation:</b> D - R positive = cause criterion, negative = effect criterion.",
+"FARE Method":"<b>Factor Relationship Method (Ginevičius, 2008)</b><br><b>Input:</b> Importance score of each criterion based on its relationship with other criteria.<br><b>Steps:</b> 1) Select most important criterion, 2) Rate others in relation to it, 3) Normalize scores.<br><b>Interpretation:</b> Considers interrelationship among criteria like DEMATEL but simpler.",
+"LMAW Method":"<b>Logarithm Methodology of Additive Weights (Pamučar et al., 2021)</b><br><b>Input:</b> Expert priority score for each criterion.<br><b>Formula:</b> w = ln(score + 1) / Sum of ln(score + 1).<br><b>Interpretation:</b> Logarithm reduces extreme difference between high and low scores.",
+"OPA Method":"<b>Ordinal Priority Approach (Ataei et al., 2020)</b><br><b>Input:</b> Only rank of criteria, no pairwise comparison needed.<br><b>Formula:</b> w(r) = [1/r] / Sum(1/r), adjusted by rank position in optimization model.<br><b>Interpretation:</b> Works with incomplete information, only ordinal rank is enough.",
+"RANCOM Method":"<b>Ranking Comparison Method (Więckowski et al., 2023)</b><br><b>Input:</b> Only rank of each criterion.<br><b>Steps:</b> 1) Compare every criterion pair by rank, 2) Better rank = 1 point, equal = 0.5, worse = 0, 3) Sum points, 4) Normalize.<br><b>Interpretation:</b> New method, converts rank order into weight by pairwise rank comparison.",
+"DIBR Method":"<b>Defining Interrelationships Between Ranked Criteria (Pamučar et al., 2023)</b><br><b>Input:</b> 1) Rank criteria, 2) Comparative importance between consecutive ranked criteria, like SWARA.<br><b>Steps:</b> 1) Rank criteria, 2) Give importance difference, 3) Calculate q values step by step, 4) Normalize.<br><b>Interpretation:</b> Focuses on interrelationship between neighbouring ranked criteria.",
+"Entropy":"<b>Shannon Entropy Method (Shannon, 1948)</b><br><b>Input:</b> Data value of each criterion for all alternatives/pixels. No expert opinion.<br><b>Steps:</b> 1) Normalize data into proportion p, 2) Calculate entropy e = -k × Sum(p × ln p), 3) Divergence d = 1 - e, 4) Normalize d.<br><b>Interpretation:</b> Criterion with more variation in data gets higher weight, uniform data gets low weight.",
+"CRITIC":"<b>Criteria Importance Through Intercriteria Correlation (Diakoulaki et al., 1995)</b><br><b>Input:</b> Data matrix of criteria and alternatives.<br><b>Steps:</b> 1) Normalize data, 2) Calculate standard deviation (contrast), 3) Calculate correlation with other criteria (conflict), 4) Information C = SD × Sum(1 - correlation), 5) Normalize C.<br><b>Interpretation:</b> Criterion with high variation and low correlation with others gets higher weight.",
+"SD Method":"<b>Standard Deviation Method</b><br><b>Input:</b> Data values of each criterion.<br><b>Formula:</b> w = SD of criterion / Sum of SD of all criteria.<br><b>Interpretation:</b> More spread in data means more discriminating power, so higher weight.",
+"MEREC":"<b>Method based on Removal Effects of Criteria (Keshavarz-Ghorabaee et al., 2021)</b><br><b>Input:</b> Data matrix of criteria and alternatives.<br><b>Steps:</b> 1) Normalize data, 2) Calculate overall performance, 3) Remove one criterion at a time, 4) Measure change in performance, 5) Normalize removal effect.<br><b>Interpretation:</b> Criterion whose removal changes result most is most important.",
+"CILOS":"<b>Criterion Impact Loss Method (Zavadskas &amp; Podvezko, 2016)</b><br><b>Input:</b> Data matrix of criteria and alternatives.<br><b>Steps:</b> 1) Normalize data by maximum value, 2) Calculate impact loss when criterion is not at best value, 3) Normalize loss.<br><b>Interpretation:</b> Higher loss of impact means criterion is more important.",
+"IDOCRIW":"<b>Integrated Determination of Objective Criteria Weights (Zavadskas &amp; Podvezko, 2016)</b><br><b>Input:</b> Data matrix.<br><b>Formula:</b> w = Entropy weight × CILOS weight, then normalize.<br><b>Interpretation:</b> Combines two objective methods for more balanced weight.",
+"Gini Index Method":"<b>Gini Index Method</b><br><b>Input:</b> Data values of each criterion.<br><b>Formula:</b> Gini = Sum|xi - xj| / (2n × Sum xi), then normalize.<br><b>Interpretation:</b> Higher inequality/variation in data gives higher weight.",
+"Coefficient of Variation":"<b>Coefficient of Variation Method</b><br><b>Input:</b> Data values of each criterion.<br><b>Formula:</b> CV = SD / Mean; w = CV / Sum of CV.<br><b>Interpretation:</b> Relative variation is considered, so criteria with different units can be compared.",
+"Variance Method":"<b>Variance Method</b><br><b>Input:</b> Data values of each criterion.<br><b>Formula:</b> w = Variance / Sum of variance.<br><b>Interpretation:</b> Similar to SD method, but variance gives extra importance to highly variable criteria.",
+"Maximizing Deviation":"<b>Maximizing Deviation Method (Wang, 1997)</b><br><b>Input:</b> Normalized data matrix.<br><b>Steps:</b> 1) Normalize data, 2) Calculate total deviation of each criterion from its mean, 3) Normalize deviation.<br><b>Interpretation:</b> Criterion that separates alternatives most gets highest weight.",
+"CCSD Method":"<b>Correlation Coefficient and Standard Deviation Method</b><br><b>Input:</b> Data matrix.<br><b>Formula:</b> w = SD × √(1 - mean correlation), then normalize.<br><b>Interpretation:</b> Combines variation and independence: high SD and low correlation gives high weight.",
+"SECA Method":"<b>Simultaneous Evaluation of Criteria and Alternatives (Keshavarz-Ghorabaee et al., 2018)</b><br><b>Input:</b> Data matrix.<br><b>Steps:</b> 1) Normalize data, 2) Calculate SD and correlation-based conflict like CRITIC, 3) Solve optimization to get weights.<br><b>Interpretation:</b> Weight and alternative ranking are calculated together.",
+"PSI Method":"<b>Preference Selection Index Method (Maniya &amp; Bhatt, 2010)</b><br><b>Input:</b> Data matrix, no expert opinion and no relative importance needed.<br><b>Steps:</b> 1) Normalize data by maximum, 2) Calculate mean, 3) Preference variation = Sum(normalized - mean)², 4) Deviation = |1 - preference variation|, 5) Normalize.<br><b>Interpretation:</b> Criterion with suitable variation for selection gets higher weight.",
+}
 LABELS=["Very Low Suitability","Low Suitability","Moderate Suitability","High Suitability","Very High Suitability"];COLOURS=["#d73027","#fdae61","#fee08b","#a6d96a","#1a9850"]
 def norm(w):
     w=np.abs(np.array(w,float))+1e-12;return w/w.sum()
@@ -374,7 +419,7 @@ class OverlayWindow(QDialog):
             b=QPushButton(txt);b.clicked.connect(fn);r.addWidget(b)
         lay.addLayout(r);r=QHBoxLayout();self.unc=QComboBox();self.unc.addItems(["Monte Carlo","Latin Hypercube Sampling","Bootstrap Uncertainty","One-at-a-Time (OAT)","Fuzzy Alpha-Cut"]);self.sims=QSpinBox();self.sims.setRange(10,2000);self.sims.setValue(200);self.var=QSpinBox();self.var.setRange(1,50);self.var.setValue(20);b=QPushButton("Run Uncertainty Analysis");b.clicked.connect(self.run_unc)
         for w in[QLabel("Uncertainty:"),self.unc,QLabel("Simulations:"),self.sims,QLabel("Variation %:"),self.var,b]:r.addWidget(w)
-        lay.addLayout(r);r=QHBoxLayout();self.sens=QComboBox();self.slider=QSlider(Qt.Horizontal);self.slider.setRange(-25,25);self.slab=QLabel("0%");self.slider.valueChanged.connect(self.instant);r.addWidget(QLabel("Sensitivity:"));r.addWidget(self.sens);r.addWidget(self.slider);r.addWidget(self.slab);lay.addLayout(r);self.status=subtitle_label("Status: Upload rasters.");lay.addWidget(self.status);self.refresh();style(self)
+        lay.addLayout(r);r=QHBoxLayout();self.sens=QComboBox();self.slider=QSlider(Qt.Orientation.Horizontal);self.slider.setRange(-25,25);self.slab=QLabel("0%");self.slider.valueChanged.connect(self.instant);r.addWidget(QLabel("Sensitivity:"));r.addWidget(self.sens);r.addWidget(self.slider);r.addWidget(self.slab);lay.addLayout(r);self.status=subtitle_label("Status: Upload rasters.");lay.addWidget(self.status);self.refresh();style(self)
     def push_undo(self):self.undo_stack.append((list(self.files),copy.deepcopy(self.rules),copy.deepcopy(self.fuzzy),dict(self.saved)))
     def undo(self):
         if not self.undo_stack:QMessageBox.information(self,"Undo","Nothing to undo.");return
@@ -393,8 +438,8 @@ class OverlayWindow(QDialog):
             if abs(abs(gt[1])-abs(rgt[1]))>1e-9 or abs(abs(gt[5])-abs(rgt[5]))>1e-9:problems.append(os.path.basename(p)+f": different cell size ({abs(gt[1]):.6f} x {abs(gt[5]):.6f}, reference {abs(rgt[1]):.6f} x {abs(rgt[5]):.6f})")
             if (ds.RasterXSize,ds.RasterYSize)!=(ref.RasterXSize,ref.RasterYSize):problems.append(os.path.basename(p)+f": different size/extent ({ds.RasterXSize} x {ds.RasterYSize}, reference {ref.RasterXSize} x {ref.RasterYSize})")
         if problems:
-            ans=QMessageBox.question(self,"CRS / Resolution Warning","Warning:\n"+"\n".join(problems)+"\n\nPlugin will align rasters to first raster. Continue?",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)
-            return ans==QMessageBox.Yes
+            ans=QMessageBox.question(self,"CRS / Resolution Warning","Warning:\n"+"\n".join(problems)+"\n\nPlugin will align rasters to first raster. Continue?",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)
+            return ans==QMessageBox.StandardButton.Yes
         return True
     def upload(self):
         paths,_=QFileDialog.getOpenFileNames(self,"Select Rasters","","Raster Files (*.tif *.tiff *.img *.asc);;All Files (*)")
@@ -431,11 +476,11 @@ class OverlayWindow(QDialog):
         r=self.table.currentRow()
         if r<0 or r>=len(self.files):QMessageBox.warning(self,"Reclassify","Select raster first.");return
         p=self.files[r];w=ReclassifyWindow(os.path.basename(p),self.rules[p],self.values(p),self.fuzzy.get(p),self)
-        if w.exec_():self.push_undo();self.rules[p]=w.get_rules();self.fuzzy[p]=w.get_fuzzy();self.refresh()
+        if w.exec():self.push_undo();self.rules[p]=w.get_rules();self.fuzzy[p]=w.get_fuzzy();self.refresh()
     def remove(self):
         r=self.table.currentRow()
         if 0<=r<len(self.files):
-            if QMessageBox.question(self,"Remove","Remove "+os.path.basename(self.files[r])+"?",QMessageBox.Yes|QMessageBox.No)==QMessageBox.Yes:self.push_undo();self.files.pop(r);self.table.setRowCount(0);self.refresh()
+            if QMessageBox.question(self,"Remove","Remove "+os.path.basename(self.files[r])+"?",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:self.push_undo();self.files.pop(r);self.table.setRowCount(0);self.refresh()
     def up_constraint(self):
         p,_=QFileDialog.getOpenFileName(self,"Select Constraint","","Raster Files (*.tif *.tiff *.img);;All Files (*)")
         if p:self.constraint=p;self.clab.setText("Constraint: "+os.path.basename(p))
@@ -477,7 +522,7 @@ class OverlayWindow(QDialog):
         try:
             self.prepare();method=self.unc.currentText();var=self.var.value()/100;rng=np.random.default_rng(42);sims=self.sims.value();sm=np.zeros(self.scores[0].shape);sq=np.zeros(self.scores[0].shape);hi=np.zeros(self.scores[0].shape);lhs=np.zeros((sims,len(self.basew)))
             for j in range(len(self.basew)):lhs[:,j]=(rng.permutation(sims)+rng.random(sims))/sims
-            prog=QProgressDialog("Running "+method,"Cancel",0,sims,self);prog.setWindowModality(Qt.WindowModal);done=0
+            prog=QProgressDialog("Running "+method,"Cancel",0,sims,self);prog.setWindowModality(Qt.WindowModality.WindowModal);done=0
             for s in range(sims):
                 if prog.wasCanceled():break
                 if method=="Monte Carlo":w=self.basew*np.clip(rng.normal(1,var,len(self.basew)),.05,None)
@@ -521,7 +566,7 @@ class OverlayWindow(QDialog):
             if lyr.name()==name:QgsProject.instance().removeMapLayer(lyr.id())
         layer=QgsRasterLayer(p,name);QgsProject.instance().addMapLayer(layer)
         if discrete:
-            items=[QgsColorRampShader.ColorRampItem(i+1,QColor(COLOURS[i]),LABELS[i]) for i in range(5)];sh=QgsRasterShader();ramp=QgsColorRampShader();ramp.setColorRampType(QgsColorRampShader.Discrete);ramp.setColorRampItemList(items);sh.setRasterShaderFunction(ramp);layer.setRenderer(QgsSingleBandPseudoColorRenderer(layer.dataProvider(),1,sh))
+            items=[QgsColorRampShader.ColorRampItem(i+1,QColor(COLOURS[i]),LABELS[i]) for i in range(5)];sh=QgsRasterShader();ramp=QgsColorRampShader();ramp.setColorRampType(QgsColorRampShader.Type.Discrete);ramp.setColorRampItemList(items);sh.setRasterShaderFunction(ramp);layer.setRenderer(QgsSingleBandPseudoColorRenderer(layer.dataProvider(),1,sh))
         return p
     def instant(self,v):
         self.slab.setText(f"{int(round(v/5)*5):+d}%")
